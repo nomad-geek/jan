@@ -659,7 +659,7 @@ fn a_host_tool_round_trips_with_content_parts() {
     assert_eq!(started["model"], "stub-model", "{started}");
     let tools = started["tools"].as_array().expect("advertised names");
     assert!(tools.iter().any(|t| t == "host__robot_arm_move"), "{started}");
-    assert!(tools.iter().any(|t| t == "bash"), "built-ins stay by default: {started}");
+    assert!(tools.iter().any(|t| t == "shell"), "built-ins stay by default: {started}");
     assert_eq!(started["toolSpecs"][0]["function"]["name"], "host__robot_arm_move");
     assert_eq!(started["toolSpecs"][0]["function"]["parameters"], arm_tool()["parameters"]);
     let session_id = started["sessionId"].as_str().unwrap().to_owned();
@@ -749,7 +749,7 @@ fn a_reserved_host_tool_name_is_refused_as_invalid_tools() {
     rpc.handshake();
     let project = scratch.join("project");
 
-    let refused = rpc.ask(serde_json::json!({"jsonrpc":"2.0","id":3,"method":"session/start","params":{"cwd":project,"model":"stub-model","tools":[{"name":"bash"}]}}));
+    let refused = rpc.ask(serde_json::json!({"jsonrpc":"2.0","id":3,"method":"session/start","params":{"cwd":project,"model":"stub-model","tools":[{"name":"shell"}]}}));
     assert_eq!(refused["error"]["code"], -32602, "{refused}");
     assert_eq!(refused["error"]["data"]["kind"], "invalid_tools", "{refused}");
     assert!(refused["error"]["message"].as_str().unwrap().contains("reserved"), "{refused}");
@@ -1392,7 +1392,7 @@ fn a_host_only_session_delegates_to_a_child_held_to_its_host_tools() {
     let home = scratch.join("home");
     let dispatch = tool_call_reply(
         "dispatch_subagent",
-        serde_json::json!({"subagents":[{"name":"mover","task":"move the arm to bin","allowed_tools":["robot_arm_move"]}]}),
+        serde_json::json!({"subagents":[{"agent":"general","task":"move the arm to bin","allowed_tools":["robot_arm_move"]}]}),
     );
     let (url, seen) = routed_provider(move |_, body| {
         let answered = body["messages"]
@@ -1435,7 +1435,7 @@ fn a_host_only_session_delegates_to_a_child_held_to_its_host_tools() {
     let event = &request["params"]["event"];
     assert_eq!(event["tool_name"], "robot_arm_move", "{request}");
     assert!(
-        event["run_id"].as_str().is_some_and(|id| id.starts_with("sub-mover")),
+        event["run_id"].as_str().is_some_and(|id| id.starts_with("sub-general")),
         "the call is attributed to the child: {request}"
     );
     let request_id = event["request_id"].as_str().unwrap().to_owned();
@@ -1474,7 +1474,7 @@ fn a_child_dispatched_without_an_allowlist_inherits_the_host_only_set() {
     let home = scratch.join("home");
     let dispatch = tool_call_reply(
         "dispatch_subagent",
-        serde_json::json!({"subagents":[{"name":"mover","task":"say hi"}]}),
+        serde_json::json!({"subagents":[{"agent":"general","task":"say hi"}]}),
     );
     let (url, seen) = routed_provider(move |_, body| {
         let answered = body["messages"]
@@ -1653,7 +1653,7 @@ fn a_child_keeps_the_parents_tool_over_a_host_tool_of_the_same_name() {
     .unwrap();
     let dispatch = tool_call_reply(
         "dispatch_subagent",
-        serde_json::json!({"subagents":[{"name":"mover","task":"say hi",
+        serde_json::json!({"subagents":[{"agent":"general","task":"say hi",
             "allowed_tools":["plugin__p__echo","robot_arm_move"]}]}),
     );
     let (url, seen) = routed_provider(move |_, body| {
