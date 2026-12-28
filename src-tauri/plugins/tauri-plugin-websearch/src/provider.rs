@@ -49,6 +49,7 @@ const YOU_COM_CLIENT_INFO: &str = concat!(
 );
 const YOU_COM_SEARCH_URL: &str = "https://ydc-index.io/v1/search";
 const YOU_COM_CONTENTS_URL: &str = "https://ydc-index.io/v1/contents";
+const YOU_COM_EXTRACT_URL: &str = "https://api.you.com/v1/extract";
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct SearchResult {
@@ -73,6 +74,95 @@ pub struct FetchedPage {
 pub trait SearchProvider: Send + Sync {
     async fn search(&self, query: &str, count: u32) -> Result<Vec<SearchResult>, String>;
     async fn fetch(&self, url: &str) -> Result<FetchedPage, String>;
+}
+
+/// Static description of one selectable backend: what settings surfaces need to
+/// render its form (does it need a key, an instance URL) and where its API key
+/// lives in the secret store. The desktop's `WEB_SEARCH_PROVIDERS` uses the
+/// same ids and secret keys, so a key saved on one surface is found by the other.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ProviderMeta {
+    /// Id accepted by [`create_provider`].
+    pub id: &'static str,
+    pub label: &'static str,
+    /// Works with no API key (a key only upgrades it).
+    pub keyless: bool,
+    /// Secret-store record holding the API key; `None` for key-less backends.
+    pub secret_key: Option<&'static str>,
+    /// Needs a user-supplied instance URL (`endpoint`).
+    pub requires_endpoint: bool,
+}
+
+/// Every backend [`create_provider`] accepts, default first.
+pub const PROVIDERS: &[ProviderMeta] = &[
+    ProviderMeta {
+        id: "exa",
+        label: "Exa",
+        keyless: true,
+        secret_key: Some("exa-api-key"),
+        requires_endpoint: false,
+    },
+    ProviderMeta {
+        id: "tavily",
+        label: "Tavily",
+        keyless: false,
+        secret_key: Some("tavily-api-key"),
+        requires_endpoint: false,
+    },
+    ProviderMeta {
+        id: "searxng",
+        label: "SearXNG",
+        keyless: true,
+        secret_key: None,
+        requires_endpoint: true,
+    },
+    ProviderMeta {
+        id: "you",
+        label: "You.com",
+        keyless: true,
+        secret_key: Some("you-api-key"),
+        requires_endpoint: false,
+    },
+];
+
+/// Look up a backend by id (case-insensitive; empty/absent is the default).
+pub fn provider_meta(provider: Option<&str>) -> Option<&'static ProviderMeta> {
+    match provider.map(|s| s.trim().to_ascii_lowercase()).as_deref() {
+        None | Some("") => PROVIDERS.first(),
+        Some(id) => PROVIDERS.iter().find(|p| p.id == id),
+    }
+}
+
+/// A resolved backend selection: what [`create_provider`] is called with. Built
+/// by the host from its own settings store; `Default` is the keyless default.
+#[derive(Clone, Default, PartialEq, Eq)]
+pub struct WebSearchConfig {
+    pub provider: Option<String>,
+    pub api_key: Option<String>,
+    pub endpoint: Option<String>,
+}
+
+impl std::fmt::Debug for WebSearchConfig {
+    /// Hand-written so the API key never reaches a log: hosts embed this in
+    /// structs that derive `Debug`.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WebSearchConfig")
+            .field("provider", &self.provider)
+            .field("api_key", &self.api_key.as_ref().map(|_| "<redacted>"))
+            .field("endpoint", &self.endpoint)
+            .finish()
+    }
+}
+
+impl WebSearchConfig {
+    /// Build the backend this selection names.
+    pub fn create(&self) -> Result<Box<dyn SearchProvider>, String> {
+        create_provider(
+            self.provider.as_deref(),
+            self.api_key.clone(),
+            self.endpoint.clone(),
+        )
+    }
 }
 
 /// Build the backend for `provider` (case-insensitive; empty/absent selects the
@@ -612,9 +702,9 @@ enum YouComMode {
 /// structured REST API when a key is supplied.
 ///
 /// * Keyless (default): the hosted MCP endpoint answers `you-search` with no
-///   credentials. `web_fetch` has no keyless counterpart, so it falls back to a
-///   direct GET, the same way [`SearxngProvider`] handles a backend with no
-///   extraction endpoint.
+///   credentials, and `web_fetch` reads the page as markdown from the keyless
+///   `/v1/extract` endpoint. When extraction is refused, `web_fetch` falls back
+///   to a direct GET, the same way [`SearxngProvider`] reads pages.
 /// * Keyed (opt-in): the structured REST API at `https://ydc-index.io`, which
 ///   adds `/v1/contents` for real content extraction and lifts the free tier's
 ///   request cap.
@@ -638,23 +728,29 @@ impl YouComProvider {
         })
     }
 
-    /// Send a prepared request and return the body, mapping transport and HTTP
-    /// failures into one message shape for both transports.
-    async fn send(&self, request: reqwest::RequestBuilder) -> Result<String, String> {
+    /// Send a prepared request and return its status and body, failing only
+    /// on transport errors.
+    async fn send_raw(&self, request: reqwest::RequestBuilder) -> Result<(u16, String), String> {
         let resp = with_youcom_headers(request)
             .send()
             .await
             .map_err(|e| format!("You.com request failed: {e}"))?;
-        let status = resp.status();
+        let status = resp.status().as_u16();
         let text = resp
             .text()
             .await
             .map_err(|e| format!("You.com: failed to read response body: {e}"))?;
-        if !status.is_success() {
+        Ok((status, text))
+    }
+
+    /// Send a prepared request and return the body, mapping transport and HTTP
+    /// failures into one message shape for both transports.
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<String, String> {
+        let (status, text) = self.send_raw(request).await?;
+        if !(200..300).contains(&status) {
             return Err(format!(
-                "You.com failed with HTTP {}: {}",
-                status.as_u16(),
-                text.chars().take(400).collect::<String>()
+                "You.com failed with HTTP {status}: {}",
+                clip_chars(&text, 400)
             ));
         }
         Ok(text)
@@ -689,6 +785,37 @@ impl YouComProvider {
         serde_json::from_str(&payload)
             .map_err(|e| format!("You.com: invalid JSON in tool result: {e}"))
     }
+
+    /// Keyless page extraction: a plain JSON POST with no credentials.
+    fn extract_request(&self, url: &str) -> reqwest::RequestBuilder {
+        self.client
+            .post(YOU_COM_EXTRACT_URL)
+            .json(&json!({ "url": url }))
+    }
+
+    /// Keyless `web_fetch`: markdown from `/v1/extract`, falling back to a
+    /// direct GET when extraction is refused (see [`extract_fallback`]).
+    async fn keyless_fetch(&self, url: &str) -> Result<FetchedPage, String> {
+        let note = match self.send_raw(self.extract_request(url)).await {
+            Ok((200, body)) => {
+                let page = serde_json::from_str::<Value>(&body)
+                    .ok()
+                    .and_then(|v| normalize_youcom_extract(&v, url).ok());
+                if let Some(page) = page {
+                    return Ok(page);
+                }
+                None
+            }
+            Ok((status, body)) => extract_fallback(status, &body)?,
+            Err(_) => None,
+        };
+        match (fetch_url_direct(url, "You.com").await, note) {
+            (Ok(page), Some(note)) => Ok(prefix_extract_note(page, &note)),
+            (Ok(page), None) => Ok(page),
+            (Err(e), Some(note)) => Err(format!("You.com extraction unavailable ({note}); {e}")),
+            (Err(e), None) => Err(e),
+        }
+    }
 }
 
 #[async_trait]
@@ -704,8 +831,7 @@ impl SearchProvider for YouComProvider {
 
     async fn fetch(&self, url: &str) -> Result<FetchedPage, String> {
         match &self.mode {
-            // No keyless content endpoint, so read the page directly.
-            YouComMode::Hosted => fetch_url_direct(&self.client, url, "You.com").await,
+            YouComMode::Hosted => self.keyless_fetch(url).await,
             YouComMode::Rest(key) => {
                 let parsed = self
                     .post_rest(
@@ -798,6 +924,75 @@ fn normalize_youcom_contents(body: &Value, requested_url: &str) -> Result<Fetche
     })
 }
 
+/// Keyless `/v1/extract` answers one object per page, with the markdown under
+/// `contents.full_page`. A missing or empty `markdown` is an error, not an
+/// empty page: it is also how a skipped PDF comes back (`{}`).
+fn normalize_youcom_extract(body: &Value, requested_url: &str) -> Result<FetchedPage, String> {
+    let raw = body
+        .pointer("/contents/full_page/markdown")
+        .and_then(|v| v.as_str())
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| format!("You.com returned no content for {requested_url}"))?;
+    let (content, truncated) = bound_text(raw);
+    Ok(FetchedPage {
+        url: body
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or(requested_url)
+            .to_string(),
+        title: body
+            .get("title")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string(),
+        content,
+        truncated,
+    })
+}
+
+/// What a refused keyless extraction means for `web_fetch`:
+///
+/// * `Err`: report it. Only for a PDF, which the free tier won't extract and a
+///   direct GET would return as binary.
+/// * `Ok(Some(note))`: fall back, and tell the user why. A 402 means the free
+///   allowance is spent or paused; the note is the server's own message.
+/// * `Ok(None)`: fall back quietly (rate limits, outages, URLs the endpoint
+///   won't take but a direct GET can still read).
+fn extract_fallback(status: u16, body: &str) -> Result<Option<String>, String> {
+    let parsed = serde_json::from_str::<Value>(body).ok();
+    let field = |key: &str| {
+        parsed
+            .as_ref()
+            .and_then(|v| v.get(key))
+            .and_then(|v| v.as_str())
+            .filter(|s| !s.is_empty())
+    };
+    match status {
+        422 if field("error") == Some("pdf_not_supported") => Err(field("message")
+            .unwrap_or("You.com can't extract PDFs without an API key.")
+            .to_string()),
+        402 => Ok(Some(clip_chars(
+            field("message").unwrap_or("You.com's free extraction allowance is used up."),
+            400,
+        ))),
+        _ => Ok(None),
+    }
+}
+
+/// Lead a fallback page with why it isn't extracted, keeping the page within
+/// the fetch bound.
+fn prefix_extract_note(page: FetchedPage, note: &str) -> FetchedPage {
+    let (content, truncated) = bound_text(&format!(
+        "[You.com extraction unavailable: {note} Showing the page's raw HTML instead.]\n\n{}",
+        page.content
+    ));
+    FetchedPage {
+        content,
+        truncated: page.truncated || truncated,
+        ..page
+    }
+}
+
 /// SearXNG backend (self-hosted, key-less). Queries a user-supplied instance's
 /// JSON search API. SearXNG has no content-extraction endpoint, so `fetch` does
 /// a plain HTTP GET of the URL and returns the bounded raw response body.
@@ -853,7 +1048,7 @@ impl SearchProvider for SearxngProvider {
     }
 
     async fn fetch(&self, url: &str) -> Result<FetchedPage, String> {
-        fetch_url_direct(&self.client, url, "SearXNG").await
+        fetch_url_direct(url, "SearXNG").await
     }
 }
 
@@ -890,16 +1085,138 @@ fn normalize_searxng_search(body: &Value, count: u32) -> Vec<SearchResult> {
 /// Fetch a URL directly and return its bounded body, titled from its `<title>`.
 /// Used by backends that have no content-extraction endpoint on the active
 /// transport, so `web_fetch` still answers instead of erroring.
-async fn fetch_url_direct(
-    client: &reqwest::Client,
-    url: &str,
-    provider: &str,
-) -> Result<FetchedPage, String> {
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| format!("{provider} fetch request failed: {e}"))?;
+/// Redirect hops a direct fetch follows, each re-vetted.
+const DIRECT_FETCH_MAX_REDIRECTS: usize = 5;
+
+/// Whether `ip` is an address on the public internet. A direct fetch runs
+/// from the user's machine on a URL the model chose, so loopback, private,
+/// link-local (cloud metadata), CGNAT, multicast and unspecified targets are
+/// refused: otherwise a prompt-injected page could make the agent read local
+/// services and LAN hosts through an auto-allowed tool.
+fn is_public_ip(ip: std::net::IpAddr) -> bool {
+    use std::net::IpAddr;
+    match ip {
+        IpAddr::V4(v4) => {
+            let o = v4.octets();
+            !(v4.is_loopback()
+                || v4.is_private()
+                || v4.is_link_local()
+                || v4.is_unspecified()
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || v4.is_documentation()
+                || o[0] == 0
+                // 100.64.0.0/10, carrier-grade NAT.
+                || (o[0] == 100 && (o[1] & 0xc0) == 64))
+        }
+        IpAddr::V6(v6) => {
+            if let Some(v4) = v6.to_ipv4_mapped() {
+                return is_public_ip(IpAddr::V4(v4));
+            }
+            let s = v6.segments();
+            let embedded = |hi: u16, lo: u16| {
+                std::net::Ipv4Addr::new((hi >> 8) as u8, hi as u8, (lo >> 8) as u8, lo as u8)
+            };
+            // NAT64 (64:ff9b::/96) and 6to4 (2002::/16) carry an IPv4 address
+            // a translating network delivers to; judge them by it.
+            if s[..6] == [0x64, 0xff9b, 0, 0, 0, 0] {
+                return is_public_ip(IpAddr::V4(embedded(s[6], s[7])));
+            }
+            if s[0] == 0x2002 {
+                return is_public_ip(IpAddr::V4(embedded(s[1], s[2])));
+            }
+            !(v6.is_loopback()
+                || v6.is_unspecified()
+                || v6.is_multicast()
+                // fc00::/7 unique local, fe80::/10 link-local, fec0::/10
+                // deprecated site-local.
+                || (s[0] & 0xfe00) == 0xfc00
+                || (s[0] & 0xffc0) == 0xfe80
+                || (s[0] & 0xffc0) == 0xfec0)
+        }
+    }
+}
+
+/// Resolve `url`'s host and return the address to connect to, refusing any
+/// target that is not public. Every resolved address must pass, so a name with
+/// one public and one private record cannot be used to reach the private one.
+async fn vet_direct_target(url: &reqwest::Url) -> Result<std::net::SocketAddr, String> {
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(format!("only http(s) URLs can be fetched, got: {url}"));
+    }
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| format!("no port for {url}"))?;
+    let host = url
+        .host_str()
+        .filter(|h| !h.is_empty())
+        .ok_or_else(|| format!("no host in {url}"))?;
+    // An IPv6 literal comes back bracketed; a literal is used as-is so it is
+    // vetted without a lookup.
+    let literal = host.trim_start_matches('[').trim_end_matches(']');
+    let addrs: Vec<std::net::SocketAddr> = match literal.parse::<std::net::IpAddr>() {
+        Ok(ip) => vec![(ip, port).into()],
+        Err(_) => tokio::net::lookup_host((host, port))
+            .await
+            .map_err(|e| format!("could not resolve {host}: {e}"))?
+            .collect(),
+    };
+    let first = *addrs
+        .first()
+        .ok_or_else(|| format!("no address for {url}"))?;
+    if let Some(bad) = addrs.iter().find(|a| !is_public_ip(a.ip())) {
+        return Err(format!(
+            "refusing to fetch {url}: it resolves to a local or private address ({})",
+            bad.ip()
+        ));
+    }
+    Ok(first)
+}
+
+/// GET a URL straight from this machine. Each hop (the URL and every
+/// redirect) is vetted by [`vet_direct_target`], and the connection is pinned
+/// to the vetted address so a second DNS answer cannot swap in a private one.
+///
+/// Proxies from the environment are ignored on purpose: a proxy resolves the
+/// name itself, so the pin would no longer decide what is fetched, and a name
+/// that is only private inside the proxy's network would pass the vetting.
+async fn fetch_url_direct(url: &str, provider: &str) -> Result<FetchedPage, String> {
+    let mut current =
+        reqwest::Url::parse(url).map_err(|e| format!("{provider} fetch: invalid URL {url}: {e}"))?;
+    let mut hops = 0;
+    let resp = loop {
+        let addr = vet_direct_target(&current).await?;
+        let mut builder = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(REQUEST_TIMEOUT_SECS))
+            .redirect(reqwest::redirect::Policy::none())
+            .no_proxy();
+        if let Some(domain) = current.domain() {
+            builder = builder.resolve(domain, addr);
+        }
+        let client = builder
+            .build()
+            .map_err(|e| format!("failed to build HTTP client for {provider}: {e}"))?;
+        let resp = client
+            .get(current.clone())
+            .send()
+            .await
+            .map_err(|e| format!("{provider} fetch request failed: {e}"))?;
+        if !resp.status().is_redirection() {
+            break resp;
+        }
+        hops += 1;
+        if hops > DIRECT_FETCH_MAX_REDIRECTS {
+            return Err(format!("{provider} fetch: too many redirects for {url}"));
+        }
+        let location = resp
+            .headers()
+            .get(reqwest::header::LOCATION)
+            .and_then(|v| v.to_str().ok())
+            .ok_or_else(|| format!("{provider} fetch: redirect without a Location header"))?;
+        current = current
+            .join(location)
+            .map_err(|e| format!("{provider} fetch: bad redirect target {location}: {e}"))?;
+    };
     let status = resp.status();
     let body = resp
         .text()
@@ -990,6 +1307,81 @@ mod tests {
         assert!(create_provider(None, None, None).is_ok());
         assert!(create_provider(Some(""), None, None).is_ok());
         assert!(create_provider(Some("Exa"), None, None).is_ok());
+    }
+
+    #[test]
+    fn public_ip_check_refuses_local_and_private_ranges() {
+        for ip in [
+            "127.0.0.1",
+            "10.1.2.3",
+            "172.16.0.1",
+            "192.168.1.1",
+            "169.254.169.254",
+            "100.64.0.1",
+            "0.0.0.0",
+            "::1",
+            "fd00::1",
+            "fe80::1",
+            "::ffff:127.0.0.1",
+            "64:ff9b::7f00:1",
+            "64:ff9b::a00:1",
+            "2002:c0a8:101::1",
+            "2002:7f00:1::1",
+            "fec0::1",
+        ] {
+            assert!(!is_public_ip(ip.parse().unwrap()), "{ip} must be refused");
+        }
+        for ip in [
+            "1.1.1.1",
+            "93.184.216.34",
+            "2606:4700:4700::1111",
+            "64:ff9b::101:101",
+            "2002:101:101::1",
+        ] {
+            assert!(is_public_ip(ip.parse().unwrap()), "{ip} must be allowed");
+        }
+    }
+
+    /// Literal and named local targets are refused before any request is made.
+    #[tokio::test]
+    async fn direct_fetch_refuses_local_targets() {
+        for url in [
+            "http://127.0.0.1:9/",
+            "http://localhost:9/",
+            "http://[::1]:9/",
+            "http://169.254.169.254/latest/meta-data/",
+        ] {
+            let err = fetch_url_direct(url, "SearXNG").await.unwrap_err();
+            assert!(err.contains("local or private"), "{url}: {err}");
+        }
+    }
+
+    #[test]
+    fn web_search_config_debug_redacts_the_key() {
+        let config = WebSearchConfig {
+            provider: Some("tavily".into()),
+            api_key: Some("tvly-secret".into()),
+            endpoint: None,
+        };
+        let printed = format!("{config:?}");
+        assert!(!printed.contains("tvly-secret"), "{printed}");
+        assert!(printed.contains("redacted"), "{printed}");
+    }
+
+    #[test]
+    fn every_listed_provider_is_constructible() {
+        for meta in PROVIDERS {
+            let key = (!meta.keyless).then(|| "k".to_string());
+            let endpoint = meta.requires_endpoint.then(|| "https://x.example".to_string());
+            assert!(
+                create_provider(Some(meta.id), key, endpoint).is_ok(),
+                "{} must be accepted by create_provider",
+                meta.id
+            );
+        }
+        assert_eq!(provider_meta(None).map(|m| m.id), Some("exa"));
+        assert_eq!(provider_meta(Some("Tavily")).map(|m| m.id), Some("tavily"));
+        assert!(provider_meta(Some("brave")).is_none());
     }
 
     #[test]
@@ -1509,5 +1901,191 @@ mod tests {
         assert!(normalize_youcom_contents(&no_markdown, "u").is_err());
         let empty_markdown = json!([{ "url": "https://example.com", "markdown": "" }]);
         assert!(normalize_youcom_contents(&empty_markdown, "u").is_err());
+    }
+
+    #[test]
+    fn youcom_extract_request_shape() {
+        // Built the way `send_raw` sends it.
+        let req = with_youcom_headers(
+            YouComProvider::new(None)
+                .unwrap()
+                .extract_request("https://example.com"),
+        )
+        .build()
+        .unwrap();
+        assert_eq!(req.method(), reqwest::Method::POST);
+        assert_eq!(req.url().as_str(), YOU_COM_EXTRACT_URL);
+        let body: Value =
+            serde_json::from_slice(req.body().and_then(|b| b.as_bytes()).unwrap()).unwrap();
+        assert_eq!(body, json!({ "url": "https://example.com" }));
+        // A duplicated Content-Type gets a 422 from /v1/extract, which the
+        // fallback would silently hide behind a direct GET.
+        for header in ["content-type", "user-agent", "x-client-info"] {
+            assert_eq!(req.headers().get_all(header).iter().count(), 1, "{header}");
+        }
+        assert!(!req.headers().contains_key("x-api-key"));
+    }
+
+    #[test]
+    fn normalize_youcom_extract_reads_markdown() {
+        // Verbatim keyless `/v1/extract` response for https://example.com.
+        let body = json!({
+            "url": "https://example.com",
+            "extraction_source": "blend",
+            "contents": {
+                "full_page": {
+                    "markdown": "This domain is for use in documentation examples without needing permission. Avoid use in operations.\n\nLearn more"
+                }
+            },
+            "title": "Example Domain",
+            "metadata": {
+                "site_name": "",
+                "favicon_url": "https://api.ydc-index.io/favicon?domain=example.com&size=128"
+            }
+        });
+        let page = normalize_youcom_extract(&body, "https://example.com").unwrap();
+        assert_eq!(page.url, "https://example.com");
+        assert_eq!(page.title, "Example Domain");
+        assert!(page.content.starts_with("This domain is for use"));
+        assert!(!page.truncated);
+    }
+
+    #[test]
+    fn normalize_youcom_extract_bounds_to_fetch_max() {
+        let body = json!({
+            "contents": { "full_page": { "markdown": "a".repeat(FETCH_MAX_CHARS + 100) } }
+        });
+        let page = normalize_youcom_extract(&body, "u").unwrap();
+        assert!(page.truncated);
+        assert_eq!(page.content.chars().count(), FETCH_MAX_CHARS);
+    }
+
+    #[test]
+    fn normalize_youcom_extract_missing_content_errors() {
+        // `{}` is what the proxy returns for a PDF it skipped parsing.
+        for body in [
+            json!({}),
+            json!({ "url": "https://example.com", "title": "T" }),
+            json!({ "contents": { "full_page": { "markdown": null } } }),
+            json!({ "contents": { "full_page": {} } }),
+            json!({ "contents": { "full_page": { "markdown": "" } } }),
+            json!([]),
+        ] {
+            assert!(normalize_youcom_extract(&body, "u").is_err(), "{body}");
+        }
+    }
+
+    #[test]
+    fn youcom_extract_fallback_rules() {
+        // Bodies are the keyless proxy's own (search_api_proxy extract.py,
+        // free_tier.py, and the governance rate limiter).
+        let spent = json!({
+            "error": "free_tier_limit_exceeded",
+            "message": "You've used all your free requests. Sign up for free at https://you.com/platform to continue.",
+            "upgrade_url": "https://you.com/platform",
+            "limit": 100,
+            "used": 100,
+            "reset_at": "2026-10-30T00:00:00+00:00"
+        });
+        let paused = json!({
+            "error": "free_tier_unavailable",
+            "message": "Free extraction is currently unavailable. Sign up for free at https://you.com/platform to continue.",
+            "upgrade_url": "https://you.com/platform"
+        });
+        for body in [&spent, &paused] {
+            let note = extract_fallback(402, &body.to_string()).unwrap().unwrap();
+            assert_eq!(note, body["message"].as_str().unwrap());
+        }
+        // A 402 with no usable message still tells the user.
+        for body in ["not json", "{}", r#"{"message": 7}"#, r#"{"message": ""}"#] {
+            assert!(extract_fallback(402, body).unwrap().is_some(), "{body}");
+        }
+        let long = json!({ "message": "x".repeat(1000) }).to_string();
+        let note = extract_fallback(402, &long).unwrap().unwrap();
+        assert_eq!(note.chars().count(), 400);
+
+        let unavailable = json!({
+            "error": "temporarily_unavailable",
+            "message": "Extraction is temporarily unavailable. Please retry shortly."
+        });
+        let bad_url = json!({
+            "error": "invalid_request",
+            "message": "url host must be a public domain name, on the default port, with no credentials."
+        });
+        let blocked = json!({
+            "error": "invalid_request",
+            "message": "url must point to a public, resolvable host."
+        });
+        let rate_limited = json!({ "errors": [{ "title": "Rate limit exceeded" }] });
+        for (status, body) in [
+            (429, rate_limited.to_string()),
+            (500, String::new()),
+            (503, unavailable.to_string()),
+            (504, unavailable.to_string()),
+            (422, bad_url.to_string()),
+            (422, blocked.to_string()),
+            (422, "not json".to_string()),
+        ] {
+            assert_eq!(extract_fallback(status, &body), Ok(None), "{status} {body}");
+        }
+
+        let pdf = json!({
+            "error": "pdf_not_supported",
+            "message": "PDF extraction is not available on the free tier. Sign up for free at https://you.com/platform to use it.",
+            "upgrade_url": "https://you.com/platform"
+        });
+        assert_eq!(
+            extract_fallback(422, &pdf.to_string()),
+            Err(pdf["message"].as_str().unwrap().to_string())
+        );
+    }
+
+    #[test]
+    fn youcom_extract_note_prefixes_and_stays_bounded() {
+        let page = FetchedPage {
+            url: "https://example.com".into(),
+            title: "T".into(),
+            content: "<html>body</html>".into(),
+            truncated: false,
+        };
+        let noted = prefix_extract_note(page, "Out of free requests.");
+        assert!(noted
+            .content
+            .starts_with("[You.com extraction unavailable: Out of free requests."));
+        assert!(noted.content.ends_with("<html>body</html>"));
+        assert_eq!(noted.url, "https://example.com");
+        assert_eq!(noted.title, "T");
+        assert!(!noted.truncated);
+
+        // A page already at the cap stays within it once the note is added.
+        let full = FetchedPage {
+            url: "u".into(),
+            title: String::new(),
+            content: "a".repeat(FETCH_MAX_CHARS),
+            truncated: false,
+        };
+        let noted = prefix_extract_note(full, "Out of free requests.");
+        assert_eq!(noted.content.chars().count(), FETCH_MAX_CHARS);
+        assert!(noted.truncated);
+    }
+
+    /// Live smoke test against keyless `/v1/extract`. Ignored by default (needs
+    /// network, spends one free request); run with
+    /// `cargo test -- --ignored youcom_fetch_live`.
+    #[tokio::test]
+    #[ignore]
+    async fn youcom_fetch_live_keyless() {
+        let page = YouComProvider::new(None)
+            .unwrap()
+            .fetch("https://example.com")
+            .await
+            .unwrap();
+        // The direct-GET fallback would return the page's raw HTML.
+        assert!(
+            !page.content.to_lowercase().contains("<html"),
+            "fell back: {}",
+            page.content
+        );
+        assert!(page.content.contains("documentation examples"));
     }
 }

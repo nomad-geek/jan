@@ -1,5 +1,6 @@
 /* eslint-disable @typescript-eslint/no-explicit-any */
-import { describe, it, expect, vi, beforeEach } from 'vitest'
+import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest'
+import type * as WebSearchConfigModule from '@/hooks/useWebSearchConfig'
 import { render, screen, act, waitFor } from '@testing-library/react'
 import '@testing-library/jest-dom'
 import React from 'react'
@@ -52,6 +53,13 @@ const h = vi.hoisted(() => {
     ragToolNames: new Set<string>(),
     mcpToolNames: new Set<string>(),
     tools: [] as Array<{ name: string; server?: string }>,
+    extensionTools: [] as Array<{
+      wireName: string
+      extensionId: string
+      name: string
+      server: string
+      generation?: number
+    }>,
     setOomError: vi.fn(),
     setBackendError: vi.fn(),
     busyThreads: {} as Record<string, boolean>,
@@ -94,6 +102,19 @@ const h = vi.hoisted(() => {
   }
   const useChatSessionsMock: any = (selector: any) => selector(chatSessionsState)
   useChatSessionsMock.getState = () => chatSessionsState
+  // Listeners the route registers to learn a thread's session was removed (the
+  // thread was deleted); removeChatSession below notifies them.
+  const chatSessionListeners = new Set<(state: any) => void>()
+  useChatSessionsMock.subscribe = (listener: (state: any) => void) => {
+    chatSessionListeners.add(listener)
+    return () => chatSessionListeners.delete(listener)
+  }
+  const removeChatSession = (threadId: string) => {
+    const rest = { ...chatSessionsState.sessions }
+    delete rest[threadId]
+    chatSessionsState.sessions = rest
+    for (const listener of [...chatSessionListeners]) listener(chatSessionsState)
+  }
 
   const attachmentsState: any = {
     getAttachments: vi.fn(() => []),
@@ -114,14 +135,9 @@ const h = vi.hoisted(() => {
   useToolAvailableMock.getState = () => toolAvailableState
 
   const toolApprovalState: any = {
-    approveToolForThread: vi.fn(),
     clearPendingForThread: vi.fn(),
     requestApproval: vi.fn().mockResolvedValue(true),
   }
-  const useToolApprovalMock: any = (selector: any) => selector(toolApprovalState)
-  useToolApprovalMock.getState = () => toolApprovalState
-  // Transient approval store shares the same backing object so existing
-  // toolApprovalState.requestApproval / clearPendingForThread refs keep working.
   const useToolApprovalRequestsMock: any = (selector: any) =>
     selector(toolApprovalState)
   useToolApprovalRequestsMock.getState = () => toolApprovalState
@@ -133,7 +149,9 @@ const h = vi.hoisted(() => {
   const messageQueueState: any = {
     dequeue: vi.fn(() => null),
     clearQueue: vi.fn(),
+    getQueue: vi.fn((): unknown[] => []),
   }
+  const notifyRunMock = vi.fn()
   const useMessageQueueMock: any = (_selector: any) => undefined
   useMessageQueueMock.getState = () => messageQueueState
 
@@ -158,6 +176,7 @@ const h = vi.hoisted(() => {
     useModelProviderMock,
     chatSessionsState,
     useChatSessionsMock,
+    removeChatSession,
     attachmentsState,
     useChatAttachmentsMock,
     useAttachmentsState,
@@ -165,12 +184,13 @@ const h = vi.hoisted(() => {
     toolAvailableState,
     useToolAvailableMock,
     toolApprovalState,
-    useToolApprovalMock,
     useToolApprovalRequestsMock,
     agentModeState,
     useAgentModeMock,
     messageQueueState,
     useMessageQueueMock,
+    messageQueueState,
+    notifyRunMock,
   }
 })
 
@@ -182,15 +202,16 @@ vi.mock('@tanstack/react-router', () => ({
   createFileRoute: () => (config: any) => ({ ...config, id: '/threads/$threadId' }),
   useParams: () => ({ threadId: h.routeParams.threadId }),
   useSearch: () => ({ threadModel: undefined }),
+  useRouter: () => ({ navigate: vi.fn() }),
 }))
 
 vi.mock('@/containers/HeaderPage', () => ({
   default: ({ children }: any) => <div data-testid="header-page">{children}</div>,
 }))
 
-vi.mock('@/containers/DropdownModelProvider', () => ({
-  default: ({ model }: any) => (
-    <div data-testid="model-dropdown">{model ? model.id : 'no-model'}</div>
+vi.mock('@/containers/ConversationHeaderTitle', () => ({
+  ConversationHeaderTitle: ({ title }: { title?: string }) => (
+    <span data-testid="conversation-title">{title}</span>
   ),
 }))
 
@@ -301,16 +322,6 @@ vi.mock('@/lib/instructionTemplate', () => ({
   renderInstructions: (i: string) => `rendered:${i}`,
 }))
 
-vi.mock('@/lib/extension', () => ({
-  ExtensionManager: {
-    getInstance: () => ({
-      get: () => ({
-        listAttachmentsForProject: vi.fn().mockResolvedValue([]),
-      }),
-    }),
-  },
-}))
-
 vi.mock('@/lib/messages', () => ({
   convertThreadMessagesToUIMessages: (msgs: any[]) =>
     msgs.map((m) => ({
@@ -409,6 +420,15 @@ vi.mock('@/hooks/use-chat', () => ({
 vi.mock('@/hooks/useThreads', () => ({ useThreads: h.useThreadsMock }))
 vi.mock('@/hooks/useMessages', () => ({ useMessages: h.useMessagesMock }))
 vi.mock('@/hooks/useTools', () => ({ useTools: vi.fn() }))
+const extensionHost = vi.hoisted(() => ({
+  callTool: vi.fn(),
+  services: {
+    get: () => ({ listAttachmentsForProject: vi.fn().mockResolvedValue([]) }),
+  },
+}))
+vi.mock('@/lib/extensions/host', () => ({
+  getExtensionHost: () => extensionHost,
+}))
 vi.mock('@/hooks/useAppState', () => ({ useAppState: h.useAppStateMock }))
 vi.mock('@/hooks/useModelProvider', () => ({ useModelProvider: h.useModelProviderMock }))
 vi.mock('@/stores/chat-session-store', () => ({ useChatSessions: h.useChatSessionsMock }))
@@ -418,11 +438,47 @@ vi.mock('@/hooks/useChatAttachments', () => ({
 }))
 vi.mock('@/hooks/useAttachments', () => ({ useAttachments: h.useAttachmentsMock }))
 vi.mock('@/hooks/useToolAvailable', () => ({ useToolAvailable: h.useToolAvailableMock }))
-vi.mock('@/hooks/useToolApproval', () => ({ useToolApproval: h.useToolApprovalMock }))
+const shell = vi.hoisted(() => ({
+  enabled: true,
+  execute: vi.fn(async () => ({ output: 'ok' })),
+}))
+vi.mock('@/hooks/useChatShell', () => ({
+  useChatShell: { getState: () => ({ shellEnabled: shell.enabled }) },
+}))
+vi.mock('@/lib/agentTools', () => ({
+  CHAT_AGENT_TOOL_NAMES: new Set(['shell']),
+  executeAgentTool: shell.execute,
+}))
+const folder = vi.hoisted(() => ({ path: null as string | null }))
+vi.mock('@/lib/chatFolder', () => ({
+  CHAT_FOLDER_TOOL_NAMES: new Set(['read', 'ls', 'find', 'grep', 'write', 'edit']),
+  chatFolderOf: () => folder.path,
+  chatToolNeedsApproval: (name: string) =>
+    folder.path !== null && ['write', 'edit', 'shell'].includes(name),
+}))
+vi.mock('@/hooks/useChatFolder', () => ({
+  useChatFolder: () => ({
+    available: false,
+    folder: null,
+    attach: vi.fn(),
+    detach: vi.fn(),
+  }),
+}))
+vi.mock('@/containers/CoworkComposerMenu', () => ({ CoworkComposerMenu: () => null }))
+vi.mock('@/containers/dialogs/ContinueAsTaskDialog', () => ({
+  ContinueAsTaskDialog: () => null,
+}))
+vi.mock('@/lib/coworkSync', () => ({ continueChatAsTask: vi.fn() }))
+vi.mock('@/containers/CoworkWorkspacePill', () => ({ CoworkWorkspacePill: () => null }))
+const consent = vi.hoisted(() => ({ consume: vi.fn() }))
+vi.mock('@janhq/tauri-plugin-agent-tools-api', () => ({
+  consentConsume: consent.consume,
+}))
 vi.mock('@/hooks/useToolApprovalRequests', () => ({
   useToolApprovalRequests: h.useToolApprovalRequestsMock,
 }))
 vi.mock('@/hooks/useAgentMode', () => ({ useAgentMode: h.useAgentModeMock }))
+vi.mock('@/lib/runNotifications', () => ({ notifyRun: h.notifyRunMock }))
 vi.mock('@/stores/message-queue-store', () => ({ useMessageQueue: h.useMessageQueueMock }))
 
 vi.mock('@/hooks/useAutoScroll', () => ({
@@ -440,8 +496,7 @@ vi.mock('@janhq/core', () => ({
   MessageStatus: { Ready: 'ready' },
   ChatCompletionRole: { Assistant: 'assistant', User: 'user' },
   ContentType: { Text: 'text' },
-  ExtensionTypeEnum: { VectorDB: 'vectorDB' },
-  VectorDBExtension: class {},
+  ServiceKeys: { VectorDB: { id: 'vector-db' } },
 }))
 
 vi.mock('@/constants/chat', () => ({
@@ -451,6 +506,24 @@ vi.mock('@/constants/chat', () => ({
 vi.mock('@/utils/error', async (importOriginal) => ({
   ...(await importOriginal<typeof import('@/utils/error')>()),
   OUT_OF_CONTEXT_SIZE: 'OUT_OF_CONTEXT_SIZE',
+}))
+
+// The built-in web tools run in the webview rather than through the service
+// hub, so a test can see what they were handed.
+const webTool = vi.hoisted(() => ({ executeWebTool: vi.fn() }))
+vi.mock('@/lib/webSearchTool', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('@/lib/webSearchTool')>()),
+  executeWebTool: webTool.executeWebTool,
+}))
+
+// The real store persists through localStorage on every write, which this
+// environment does not provide; the route only reads the on/off switch.
+const webConfig = vi.hoisted(() => ({ enabled: true }))
+vi.mock('@/hooks/useWebSearchConfig', async (importOriginal) => ({
+  ...(await importOriginal<typeof WebSearchConfigModule>()),
+  useWebSearchConfig: {
+    getState: () => ({ webSearchEnabled: webConfig.enabled }),
+  },
 }))
 
 // -----------------------------------------------------------------------------
@@ -479,6 +552,10 @@ const renderComponent = () => {
 
 describe('ThreadDetail route', () => {
   beforeEach(() => {
+    // Leaving a thread no longer ends its tool loop, so a loop an earlier test
+    // left waiting would keep its approvals. Deleting the threads ends them.
+    h.removeChatSession('thread-1')
+    h.removeChatSession('thread-2')
     vi.clearAllMocks()
     h.chatState.messages = []
     h.chatState.status = 'ready'
@@ -517,6 +594,7 @@ describe('ThreadDetail route', () => {
     h.appStateState.ragToolNames = new Set<string>()
     h.appStateState.mcpToolNames = new Set<string>()
     h.appStateState.tools = []
+    h.appStateState.extensionTools = []
     h.toolApprovalState.requestApproval = vi.fn().mockResolvedValue(true)
     hub.mcp = realMcp
     useToolCallRuntime.getState().reset()
@@ -534,10 +612,9 @@ describe('ThreadDetail route', () => {
     expect(result.threadModel).toBeUndefined()
   })
 
-  it('renders header, model dropdown, and chat input', () => {
+  it('renders header and chat input', () => {
     renderComponent()
     expect(screen.getByTestId('header-page')).toBeInTheDocument()
-    expect(screen.getByTestId('model-dropdown')).toHaveTextContent('gpt-x')
     expect(screen.getByTestId('chat-input')).toBeInTheDocument()
     expect(screen.getByTestId('chat-status')).toHaveTextContent('ready')
   })
@@ -549,10 +626,12 @@ describe('ThreadDetail route', () => {
     expect(h.threadsState.setCurrentThreadId).toHaveBeenLastCalledWith(undefined)
   })
 
-  it('clears this thread pending tool approvals on unmount', () => {
+  // Leaving is not Stop: an approval the thread waits on stays up, and is still
+  // there to answer on return (#9311).
+  it('keeps this thread pending tool approvals on unmount', () => {
     const { unmount } = renderComponent()
     unmount()
-    expect(h.toolApprovalState.clearPendingForThread).toHaveBeenCalledWith('thread-1')
+    expect(h.toolApprovalState.clearPendingForThread).not.toHaveBeenCalled()
   })
 
   it('renders messages passed through useChat', () => {
@@ -574,6 +653,60 @@ describe('ThreadDetail route', () => {
       expect(h.mockSendMessage).toHaveBeenCalled()
     })
     expect(h.messagesState.addMessage).toHaveBeenCalled()
+  })
+
+  it('keeps the thread in its project when attachments are embedded', async () => {
+    const project = { id: 'p1', name: 'Proj', updated_at: 1 }
+    h.threadsState.threads['thread-1'].metadata = { project }
+    h.attachmentsState.getAttachments = vi.fn(() => [
+      { name: 'doc.pdf', type: 'document', path: '/doc.pdf' },
+    ])
+    vi.mocked(processAttachmentsForSend).mockResolvedValueOnce({
+      processedAttachments: [],
+      hasEmbeddedDocuments: true,
+    } as any)
+    renderComponent()
+    await act(async () => {
+      screen.getByTestId('chat-send').click()
+    })
+    await waitFor(() => {
+      expect(h.threadsState.updateThread).toHaveBeenCalledWith('thread-1', {
+        metadata: { project, hasDocuments: true },
+      })
+    })
+    h.attachmentsState.getAttachments = vi.fn(() => [])
+  })
+
+  it('keeps a project move made while attachments were embedding', async () => {
+    const original = h.threadsState.threads['thread-1']
+    const before = { id: 'p1', name: 'Before', updated_at: 1 }
+    const moved = { id: 'p2', name: 'Moved', updated_at: 2 }
+    h.threadsState.threads['thread-1'] = {
+      ...original,
+      metadata: { project: before },
+    }
+    h.attachmentsState.getAttachments = vi.fn(() => [
+      { name: 'doc.pdf', type: 'document', path: '/doc.pdf' },
+    ])
+    vi.mocked(processAttachmentsForSend).mockImplementationOnce(async () => {
+      // The user moves the thread to another project while it embeds.
+      h.threadsState.threads['thread-1'] = {
+        ...h.threadsState.threads['thread-1'],
+        metadata: { project: moved, titleSetManually: true },
+      }
+      return { processedAttachments: [], hasEmbeddedDocuments: true } as any
+    })
+    renderComponent()
+    await act(async () => {
+      screen.getByTestId('chat-send').click()
+    })
+    await waitFor(() => {
+      expect(h.threadsState.updateThread).toHaveBeenCalledWith('thread-1', {
+        metadata: { project: moved, titleSetManually: true, hasDocuments: true },
+      })
+    })
+    h.threadsState.threads['thread-1'] = original
+    h.attachmentsState.getAttachments = vi.fn(() => [])
   })
 
   it('passes the auto-inline budget when sending documents', async () => {
@@ -604,6 +737,63 @@ describe('ThreadDetail route', () => {
     })
     expect(promptIngestionChoices).not.toHaveBeenCalled()
     h.attachmentsState.getAttachments = vi.fn(() => [])
+  })
+
+  describe('when processing a document fails', () => {
+    const sheet = { name: 'sheet.xlsx', type: 'document', path: '/sheet.xlsx' }
+    const later = { name: 'later.png', type: 'image', path: '/later.png' }
+
+    // `openThreadId` is the thread the store reports as open when the failure
+    // lands: its own, or null after the user went Home. The attachments are
+    // keyed by thread, so they go back to it either way.
+    const sendAndFail = async (openThreadId: string | null = 'thread-1') => {
+      h.threadsState.currentThreadId = openThreadId ?? undefined
+      h.attachmentsState.getAttachments = vi.fn(() => [sheet])
+      vi.mocked(processAttachmentsForSend).mockRejectedValueOnce(
+        new Error("Couldn't read sheet.xlsx as text.")
+      )
+      renderComponent()
+      await act(async () => {
+        screen.getByTestId('chat-send').click()
+      })
+      await waitFor(() => {
+        expect(h.attachmentsState.setAttachments).toHaveBeenCalledWith(
+          'thread-1',
+          expect.any(Function)
+        )
+      })
+    }
+
+    afterEach(() => {
+      h.attachmentsState.getAttachments = vi.fn(() => [])
+      delete h.threadsState.currentThreadId
+      usePrompt.getState().resetPrompt()
+    })
+
+    it('gives back the draft and attachments, ahead of any added since', async () => {
+      await sendAndFail()
+
+      const updater = vi
+        .mocked(h.attachmentsState.setAttachments)
+        .mock.calls.map((c) => c[1])
+        .find((u) => typeof u === 'function')
+      expect(updater?.([later])).toEqual([sheet, later])
+      expect(usePrompt.getState().prompt).toBe('hello world')
+      expect(h.mockSendMessage).not.toHaveBeenCalled()
+    })
+
+    it('keeps what the user typed while the document was processing', async () => {
+      usePrompt.getState().setPrompt('typed meanwhile')
+      await sendAndFail()
+
+      expect(usePrompt.getState().prompt).toBe('typed meanwhile')
+    })
+
+    it('does not write the draft into another screen after the user left the thread', async () => {
+      await sendAndFail(null)
+
+      expect(usePrompt.getState().prompt).toBe('')
+    })
   })
 
   describe('when the auto-inline budget is gone at send time', () => {
@@ -906,16 +1096,325 @@ describe('ThreadDetail route', () => {
       expect(screen.queryByText('Increase Context Size')).toBeNull()
     })
 
-    it('still offers Increase Context Size for a local model near ctx_len', () => {
+    it('notifies a failure, not a finish, for a context-limit stop', () => {
       h.modelProviderState.selectedProvider = 'llamacpp'
       renderComponent()
       act(() => {
         finishAtLength()
       })
-      expect(
-        h.messagesState.addMessage.mock.calls.some((c: any[]) => c[0].id === 'a-len')
-      ).toBe(false)
+      expect(h.notifyRunMock).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'error', threadId: 'thread-1' })
+      )
+    })
+
+    it('notifies a finish for a truncated cloud reply', () => {
+      h.modelProviderState.selectedProvider = 'anthropic'
+      renderComponent()
+      act(() => {
+        finishAtLength()
+      })
+      expect(h.notifyRunMock).toHaveBeenCalledWith(
+        expect.objectContaining({ kind: 'finish' })
+      )
+    })
+
+    it('does not notify a finish while a queued message will run next', () => {
+      h.modelProviderState.selectedProvider = 'anthropic'
+      h.messageQueueState.getQueue.mockReturnValue([{ text: 'next' }])
+      renderComponent()
+      act(() => {
+        finishAtLength()
+      })
+      expect(h.notifyRunMock).not.toHaveBeenCalled()
+      h.messageQueueState.getQueue.mockReturnValue([])
+    })
+
+    // A reply that fills a local model's context was generated; dropping it left
+    // the user with only their own message and a banner.
+    it('keeps the partial reply of a local model near ctx_len, with the banner', () => {
+      h.modelProviderState.selectedProvider = 'llamacpp'
+      renderComponent()
+      act(() => {
+        finishAtLength()
+      })
+      const added = h.messagesState.addMessage.mock.calls.map((c: any[]) => c[0])
+      const persisted = added.find((m: any) => m.id === 'a-len')
+      expect(persisted).toBeTruthy()
+      expect(persisted.metadata.stopped).toBe(true)
       expect(screen.getByText('Increase Context Size')).toBeInTheDocument()
+    })
+
+    // Clicks Increase Context Size and lets its delayed regenerate fire. Returns
+    // what the click replayed to the thread's transport as the assistant prefill.
+    const increaseContext = async () => {
+      const setContinueFromContent = vi.fn()
+      h.chatSessionsState.sessions = {
+        'thread-1': {
+          transport: { getTurnModelSelection: () => null, setContinueFromContent },
+        },
+      }
+      const realModels = hub.models as () => Record<string, unknown>
+      hub.models = () => ({
+        ...realModels(),
+        updateModelSettings: vi.fn().mockResolvedValue(undefined),
+      })
+      vi.useFakeTimers()
+      try {
+        await act(async () => {
+          screen.getByText('Increase Context Size').click()
+        })
+        await act(async () => {
+          vi.advanceTimersByTime(1000)
+        })
+      } finally {
+        vi.clearAllTimers()
+        vi.useRealTimers()
+        hub.models = realModels
+        h.chatSessionsState.sessions = {}
+      }
+      return setContinueFromContent
+    }
+
+    // The saved partial is in memory only; after a restart the stopped reply is
+    // what hydration restored. Increase Context Size resumes it in place instead
+    // of regenerating from scratch and keeping the partial as another version,
+    // and replays its reasoning with its text.
+    it('resumes the stored partial in place after an application restart', async () => {
+      h.modelProviderState.selectedProvider = 'llamacpp'
+      h.chatState.status = 'error'
+      h.chatState.error = new Error(
+        'request (518 tokens) exceeds the available context size (512 tokens)'
+      )
+      h.chatState.messages = [
+        { id: 'u1', role: 'user', parts: [{ type: 'text', text: 'q' }] },
+        {
+          id: 'a-len',
+          role: 'assistant',
+          parts: [
+            { type: 'reasoning', text: 'thinking' },
+            { type: 'text', text: 'partial answer' },
+          ],
+          metadata: { stopped: true, parentId: 'u1' },
+        },
+      ]
+      const stored = [
+        { id: 'u1', role: 'user', thread_id: 'thread-1', content: [], metadata: { parentId: null } },
+        { id: 'a-len', role: 'assistant', thread_id: 'thread-1', content: [], metadata: { stopped: true, parentId: 'u1' } },
+      ]
+      h.messagesState.getMessages = vi.fn(() => stored)
+      renderComponent()
+      const onFinish = (h as any).capturedOnFinish
+
+      const prefill = await increaseContext()
+      expect(h.mockRegenerate).toHaveBeenCalledWith({ messageId: 'a-len' })
+      expect(prefill).toHaveBeenCalledWith({
+        text: 'partial answer',
+        reasoning: 'thinking',
+      })
+
+      act(() => {
+        onFinish({
+          message: {
+            id: 'a-new',
+            role: 'assistant',
+            parts: [{ type: 'text', text: 'partial answer, done' }],
+            metadata: {},
+          },
+          isAbort: false,
+          isError: false,
+        })
+      })
+      expect(h.messagesState.deleteMessage).toHaveBeenCalledWith('thread-1', 'a-len')
+    })
+
+    // A thinking model can fill the context while still reasoning: there is no
+    // text yet, but the reasoning is what to resume from.
+    it('resumes a reply that filled the context while still reasoning', async () => {
+      h.modelProviderState.selectedProvider = 'llamacpp'
+      renderComponent()
+      act(() => {
+        ;(h as any).capturedOnFinish({
+          message: {
+            id: 'a-len',
+            role: 'assistant',
+            parts: [{ type: 'reasoning', text: 'still thinking' }],
+            metadata: {
+              finishReason: 'length',
+              usage: { inputTokens: 30000, outputTokens: 4000 },
+            },
+          },
+          isAbort: false,
+          isError: false,
+        })
+      })
+
+      const prefill = await increaseContext()
+      expect(h.mockRegenerate).toHaveBeenCalledWith({ messageId: 'a-len' })
+      expect(prefill).toHaveBeenCalledWith({
+        text: '',
+        reasoning: 'still thinking',
+      })
+    })
+  })
+
+  // #9311: a turn keeps running after the user opens another thread, and its
+  // onFinish is a closure of the render that created its chat. What the open
+  // thread set up for its own next reply, and its banners, must not be taken
+  // or shown by the background thread's turn.
+  describe('a turn finishing behind another thread', () => {
+    const Component = () => Route.component as React.ComponentType
+    const text = (value: string) => [
+      { type: 'text', text: { value, annotations: [] } },
+    ]
+    const threadB = [
+      { id: 'b-u1', role: 'user', created_at: 1, content: text('q'), metadata: { parentId: null } },
+      { id: 'b-a1', role: 'assistant', created_at: 2, content: text('r'), metadata: { parentId: 'b-u1' } },
+    ]
+    const openThreadB = (rerender: (ui: React.ReactElement) => void) => {
+      const C = Component()
+      h.routeParams.threadId = 'thread-2'
+      h.threadsState.threads['thread-2'] = {
+        id: 'thread-2',
+        title: 'Other',
+        metadata: {},
+        assistants: [],
+        model: { id: 'gpt-x', provider: 'openai' },
+      }
+      const threadA = h.messagesState.getMessages()
+      h.messagesState.getMessages = vi.fn((id?: string) =>
+        id === 'thread-2' ? threadB : threadA
+      )
+      h.chatState.messages = [
+        { id: 'b-u1', role: 'user', parts: [{ type: 'text', text: 'q' }] },
+        { id: 'b-a1', role: 'assistant', parts: [{ type: 'text', text: 'r' }] },
+      ]
+      rerender(<C />)
+    }
+    const persisted = (id: string) =>
+      h.messagesState.addMessage.mock.calls
+        .map((c: any[]) => c[0])
+        .find((m: any) => m.id === id)
+
+    afterEach(() => {
+      h.routeParams.threadId = 'thread-1'
+      delete h.threadsState.threads['thread-2']
+    })
+
+    it("leaves the open thread's pending reply parent for its own reply", () => {
+      const { rerender } = renderComponent()
+      const onFinishA = (h as any).capturedOnFinish
+      openThreadB(rerender)
+      // The open thread starts a new version of its reply.
+      act(() => {
+        screen.getByTestId('regen-b-a1').click()
+      })
+
+      act(() => {
+        onFinishA({
+          message: { id: 'a-bg', role: 'assistant', parts: [{ type: 'text', text: 'A' }], metadata: {} },
+          isAbort: false,
+        })
+      })
+      expect(persisted('a-bg').thread_id).toBe('thread-1')
+      expect(persisted('a-bg').metadata.parentId).not.toBe('b-u1')
+
+      act(() => {
+        ;(h as any).capturedOnFinish({
+          message: { id: 'b-a2', role: 'assistant', parts: [{ type: 'text', text: 'B' }], metadata: {} },
+          isAbort: false,
+        })
+      })
+      expect(persisted('b-a2').metadata.parentId).toBe('b-u1')
+    })
+
+    // The partial shown while the model reloads after "Increase Context Size"
+    // belongs to its thread: never shown in another, and cleared by its own
+    // turn finishing even while another thread is open.
+    it("keeps the reload placeholder to its own thread", async () => {
+      h.modelProviderState.selectedProvider = 'llamacpp'
+      const C = Route.component as React.ComponentType
+      const { rerender } = renderComponent()
+      const onFinishA = (h as any).capturedOnFinish
+      act(() => {
+        onFinishA({
+          message: {
+            id: 'a-len',
+            role: 'assistant',
+            parts: [{ type: 'text', text: 'partial answer' }],
+            metadata: {
+              finishReason: 'length',
+              usage: { inputTokens: 30000, outputTokens: 4000 },
+            },
+          },
+          isAbort: false,
+          isError: false,
+        })
+      })
+      const realModels = hub.models as () => Record<string, unknown>
+      hub.models = () => ({
+        ...realModels(),
+        updateModelSettings: vi.fn().mockResolvedValue(undefined),
+      })
+      // The click regenerates after a delay; it must not fire in a later test.
+      vi.useFakeTimers()
+      try {
+        await act(async () => {
+          screen.getByText('Increase Context Size').click()
+        })
+      } finally {
+        vi.clearAllTimers()
+        vi.useRealTimers()
+        hub.models = realModels
+      }
+      // In front, its own thread shows the partial while the model reloads.
+      h.chatState.status = 'submitted'
+      rerender(<C />)
+      expect(screen.getByTestId('message-a-len')).toBeInTheDocument()
+
+      openThreadB(rerender)
+      expect(screen.queryByTestId('message-a-len')).toBeNull()
+
+      // A's resumed reply finishes behind B.
+      act(() => {
+        onFinishA({
+          message: { id: 'a-len', role: 'assistant', parts: [{ type: 'text', text: 'partial answer, done' }], metadata: {} },
+          isAbort: false,
+        })
+      })
+      h.routeParams.threadId = 'thread-1'
+      h.chatState.messages = []
+      rerender(<C />)
+      expect(screen.queryByTestId('message-a-len')).toBeNull()
+    })
+
+    it("does not show its context-limit banner on the open thread", () => {
+      h.modelProviderState.selectedProvider = 'llamacpp'
+      const { rerender } = renderComponent()
+      const onFinishA = (h as any).capturedOnFinish
+      openThreadB(rerender)
+
+      act(() => {
+        onFinishA({
+          message: {
+            id: 'a-len',
+            role: 'assistant',
+            parts: [{ type: 'text', text: 'partial answer' }],
+            metadata: {
+              finishReason: 'length',
+              usage: { inputTokens: 30000, outputTokens: 4000 },
+            },
+          },
+          isAbort: false,
+          isError: false,
+        })
+      })
+
+      expect(screen.queryByText('Increase Context Size')).toBeNull()
+      // Stamped on its own thread instead, which shows it on return.
+      const stamped = h.messagesState.updateMessage.mock.calls
+        .map((c: any[]) => c[0])
+        .find((m: any) => m.metadata?.contextError)
+      expect(stamped?.id).toBe('u1')
     })
   })
 
@@ -1056,6 +1555,331 @@ describe('ThreadDetail route', () => {
     })
   })
 
+  // #9222: the shell switch is enforced where the command would run, so a call
+  // that still arrives while it is off (replayed history, a turn in flight when
+  // the switch flipped) is refused rather than auto-approved.
+  describe('the chat shell switch at execution time', () => {
+    const shellCall = (id: string) => ({
+      toolCall: { toolCallId: id, toolName: 'shell', input: { command: 'ls' } },
+    })
+    const finish = () =>
+      (h as any).capturedOnFinish({
+        message: {
+          id: 'a-sh',
+          role: 'assistant',
+          parts: [{ type: 'text', text: '' }],
+          metadata: { finishReason: 'tool-calls' },
+        },
+        isAbort: false,
+      })
+
+    beforeEach(() => {
+      shell.enabled = true
+      shell.execute.mockClear()
+      h.toolApprovalState.requestApproval = vi.fn().mockResolvedValue(false)
+    })
+
+    it('runs the shell without a prompt while the switch is on', async () => {
+      renderComponent()
+      await act(async () => {
+        await (h as any).capturedOnToolCall(shellCall('sh1'))
+      })
+      await act(async () => {
+        await finish()
+      })
+      expect(h.toolApprovalState.requestApproval).not.toHaveBeenCalled()
+      expect(shell.execute).toHaveBeenCalledTimes(1)
+    })
+
+    it('does not run the shell, and says why, once the switch is off', async () => {
+      shell.enabled = false
+      renderComponent()
+      await act(async () => {
+        await (h as any).capturedOnToolCall(shellCall('sh2'))
+      })
+      await act(async () => {
+        await finish()
+      })
+      expect(shell.execute).not.toHaveBeenCalled()
+      expect(h.mockAddToolOutput).toHaveBeenCalledWith(
+        expect.objectContaining({
+          toolCallId: 'sh2',
+          tool: 'shell',
+          state: 'output-error',
+          // What the model reads on its next turn: why the call did not run, and
+          // that calling it again cannot succeed.
+          errorText: expect.stringMatching(/turned off.*Do not call the shell again/s),
+        })
+      )
+    })
+
+    // A prompt for a tool the user turned off is itself wrong: an "always allow"
+    // answer could save a permission for it. It is refused before any prompt,
+    // on both paths that can open one.
+    it('never prompts for a shell call while the switch is off', async () => {
+      shell.enabled = false
+      h.toolApprovalState.requestApproval = vi.fn().mockResolvedValue(true)
+      renderComponent()
+      await act(async () => {
+        await (h as any).capturedOnToolCall(shellCall('sh3'))
+      })
+      expect(h.toolApprovalState.requestApproval).not.toHaveBeenCalled()
+      await act(async () => {
+        await finish()
+      })
+      expect(h.toolApprovalState.requestApproval).not.toHaveBeenCalled()
+      expect(shell.execute).not.toHaveBeenCalled()
+    })
+
+    // Turning the built-in off must not break a user's own MCP tool that happens
+    // to be called `shell`: it is not offered by the built-in any more, so the
+    // call is served by the MCP server and prompts like any MCP call.
+    it('serves an MCP tool named shell while the switch is off', async () => {
+      shell.enabled = false
+      h.appStateState.mcpToolNames = new Set(['shell'])
+      h.toolApprovalState.requestApproval = vi.fn().mockResolvedValue(true)
+      const callTool = vi.fn().mockResolvedValue({ error: '', content: [] })
+      hub.mcp = () =>
+        ({
+          callToolWithCancellation: (args: unknown) => ({
+            promise: callTool(args),
+            cancel: vi.fn().mockResolvedValue(undefined),
+            token: 't',
+          }),
+        }) as never
+      renderComponent()
+      await act(async () => {
+        await (h as any).capturedOnToolCall(shellCall('sh4'))
+      })
+      await act(async () => {
+        await finish()
+      })
+      expect(callTool).toHaveBeenCalledTimes(1)
+      // The backend runs it only on the approval of this call.
+      expect(callTool).toHaveBeenCalledWith(
+        expect.objectContaining({ threadId: 'thread-1', callId: 'sh4' })
+      )
+      expect(shell.execute).not.toHaveBeenCalled()
+      expect(h.mockAddToolOutput).not.toHaveBeenCalledWith(
+        expect.objectContaining({ toolCallId: 'sh4', state: 'output-error' })
+      )
+    })
+  })
+
+  // #9649: a folder attached to the chat. Reads run on it without asking; every
+  // call that can change it asks on its own, and the answer is never saved.
+  describe('a chat with an attached folder', () => {
+    const call = (id: string, toolName: string) => ({
+      toolCall: { toolCallId: id, toolName, input: { path: 'a.md' } },
+    })
+    const finish = () =>
+      (h as any).capturedOnFinish({
+        message: {
+          id: 'a-folder',
+          role: 'assistant',
+          parts: [{ type: 'text', text: '' }],
+          metadata: { finishReason: 'tool-calls' },
+        },
+        isAbort: false,
+      })
+    const run = async (...calls: ReturnType<typeof call>[]) => {
+      renderComponent()
+      for (const c of calls) {
+        await act(async () => {
+          await (h as any).capturedOnToolCall(c)
+        })
+      }
+      await act(async () => {
+        await finish()
+      })
+    }
+
+    beforeEach(() => {
+      shell.enabled = true
+      shell.execute.mockClear()
+      folder.path = '/Users/me/project'
+    })
+    afterEach(() => {
+      folder.path = null
+    })
+
+    it('reads the folder without asking', async () => {
+      h.toolApprovalState.requestApproval = vi.fn().mockResolvedValue(false)
+      await run(call('f1', 'read'))
+      expect(h.toolApprovalState.requestApproval).not.toHaveBeenCalled()
+      expect(shell.execute.mock.calls[0].slice(0, 2)).toEqual(['read', { path: 'a.md' }])
+    })
+
+    it('asks before every write, edit or command, with no grant saved', async () => {
+      h.toolApprovalState.requestApproval = vi.fn().mockResolvedValue(true)
+      await run(call('f2', 'write'), call('f3', 'shell'))
+      for (const [id, name] of [['f2', 'write'], ['f3', 'shell']]) {
+        expect(h.toolApprovalState.requestApproval).toHaveBeenCalledWith(
+          id,
+          name,
+          expect.anything(),
+          undefined,
+          { strict: true, origin: 'builtin' }
+        )
+        // The call id rides along: Rust runs the call only on its approval.
+        expect(shell.execute).toHaveBeenCalledWith(
+          name,
+          expect.anything(),
+          expect.anything(),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          id
+        )
+      }
+      expect(shell.execute).toHaveBeenCalledTimes(2)
+    })
+
+    it('does not write when the user declines', async () => {
+      h.toolApprovalState.requestApproval = vi.fn().mockResolvedValue(false)
+      await run(call('f4', 'edit'))
+      expect(shell.execute).not.toHaveBeenCalled()
+      expect(h.mockAddToolOutput).toHaveBeenCalledWith(
+        expect.objectContaining({ toolCallId: 'f4', state: 'output-error' })
+      )
+    })
+
+    it('refuses a file tool, without asking, once no folder is attached', async () => {
+      folder.path = null
+      h.toolApprovalState.requestApproval = vi.fn().mockResolvedValue(true)
+      await run(call('f5', 'write'))
+      expect(h.toolApprovalState.requestApproval).not.toHaveBeenCalled()
+      expect(shell.execute).not.toHaveBeenCalled()
+      expect(h.mockAddToolOutput).toHaveBeenCalledWith(
+        expect.objectContaining({
+          toolCallId: 'f5',
+          state: 'output-error',
+          errorText: expect.stringMatching(/No folder is attached/),
+        })
+      )
+    })
+  })
+
+  // #9458: search servers such as Parallel Search expose tools named
+  // `web_search` / `web_fetch`, the built-ins' own names. Execution used to
+  // route on the name alone, so the built-in provider answered (and failed)
+  // even after the user switched web search off to use their own server.
+  describe('built-in web tool names at execution time', () => {
+    interface WebCall {
+      toolCall: {
+        toolCallId: string
+        toolName: string
+        input: { query: string }
+      }
+    }
+    const webCall = (id: string, toolName = 'web_search'): WebCall => ({
+      toolCall: { toolCallId: id, toolName, input: { query: 'jan' } },
+    })
+    const finish = () =>
+      (h as any).capturedOnFinish({
+        message: {
+          id: 'a-web',
+          role: 'assistant',
+          parts: [{ type: 'text', text: '' }],
+          metadata: { finishReason: 'tool-calls' },
+        },
+        isAbort: false,
+      })
+    const run = async (call: WebCall) => {
+      renderComponent()
+      await act(async () => {
+        await (h as any).capturedOnToolCall(call)
+      })
+      await act(async () => {
+        await finish()
+      })
+    }
+    const serveMcp = () => {
+      const callTool = vi.fn().mockResolvedValue({ error: '', content: [] })
+      hub.mcp = () =>
+        ({
+          callToolWithCancellation: (args: unknown) => ({
+            promise: callTool(args),
+            cancel: vi.fn().mockResolvedValue(undefined),
+            token: 't',
+          }),
+        }) as never
+      return callTool
+    }
+
+    beforeEach(() => {
+      webConfig.enabled = true
+      webTool.executeWebTool.mockReset()
+      webTool.executeWebTool.mockResolvedValue({ content: 'page' })
+      h.toolApprovalState.requestApproval = vi.fn().mockResolvedValue(true)
+    })
+    afterEach(() => {
+      webConfig.enabled = true
+    })
+
+    it('serves the call with the built-in, without a prompt, while web search is on', async () => {
+      await run(webCall('w1'))
+      expect(webTool.executeWebTool).toHaveBeenCalledTimes(1)
+      expect(h.toolApprovalState.requestApproval).not.toHaveBeenCalled()
+    })
+
+    // janhq/jan-internal#517: on an extension's provider the model is the
+    // extension's, so a free web_fetch would reach any host it has no grant for.
+    it('asks before serving the built-in on a turn an extension provider serves', async () => {
+      const byName = h.modelProviderState.getProviderByName
+      h.modelProviderState.getProviderByName = vi.fn((name: string) => ({
+        ...byName(name),
+        source: { extensionId: 'acme.provider', extensionName: 'Acme' },
+      }))
+      try {
+        await run(webCall('w4'))
+        // Strict: neither "allow all MCP" nor a grant from an ordinary turn
+        // may answer for the model an extension serves.
+        expect(h.toolApprovalState.requestApproval).toHaveBeenCalledWith(
+          'w4',
+          'web_search',
+          'thread-1',
+          undefined,
+          { strict: true, origin: 'mcp' }
+        )
+        expect(webTool.executeWebTool).toHaveBeenCalledTimes(1)
+      } finally {
+        h.modelProviderState.getProviderByName = byName
+      }
+    })
+
+    it.each(['web_search', 'web_fetch'])(
+      'serves an MCP tool named %s through MCP, with a prompt, while web search is off',
+      async (name) => {
+        webConfig.enabled = false
+        h.appStateState.mcpToolNames = new Set([name])
+        const callTool = serveMcp()
+        await run(webCall('w2', name))
+        expect(webTool.executeWebTool).not.toHaveBeenCalled()
+        expect(h.toolApprovalState.requestApproval).toHaveBeenCalledTimes(1)
+        expect(callTool).toHaveBeenCalledTimes(1)
+        expect(callTool.mock.calls[0][0]).toMatchObject({ toolName: name })
+      }
+    )
+
+    it('refuses the call, before any prompt, when web search is off and no server provides the tool', async () => {
+      webConfig.enabled = false
+      h.appStateState.mcpToolNames = new Set(['fetch'])
+      await run(webCall('w3'))
+      expect(webTool.executeWebTool).not.toHaveBeenCalled()
+      expect(h.toolApprovalState.requestApproval).not.toHaveBeenCalled()
+      expect(h.mockAddToolOutput).toHaveBeenCalledWith(
+        expect.objectContaining({
+          toolCallId: 'w3',
+          state: 'output-error',
+          errorText: expect.stringMatching(/turned off.*Do not call web_search/s),
+        })
+      )
+    })
+  })
+
   describe('tool-call approval requested early, execution stays in onFinish', () => {
     const toolCall = (id: string) => ({
       toolCall: { toolCallId: id, toolName: 'fetch', input: { url: 'x' } },
@@ -1087,7 +1911,8 @@ describe('ThreadDetail route', () => {
         'tc1',
         'fetch',
         'thread-1',
-        undefined
+        undefined,
+        { origin: 'mcp' }
       )
     })
 
@@ -1099,14 +1924,15 @@ describe('ThreadDetail route', () => {
       renderComponent()
 
       await act(async () => {
-        await (h as any).capturedOnToolCall(toolCall('tc1'))
+        await (h as any).capturedOnToolCall(toolCall('tc-server'))
       })
 
       expect(h.toolApprovalState.requestApproval).toHaveBeenCalledWith(
-        'tc1',
+        'tc-server',
         'fetch',
         'thread-1',
-        'fetch-server'
+        'fetch-server',
+        { origin: 'mcp' }
       )
     })
 
@@ -1211,6 +2037,38 @@ describe('ThreadDetail route', () => {
       } finally {
         h.modelProviderState.selectedModel.settings = previousSettings
       }
+    })
+
+    // A page is a tool result like any other: held to the budget the window
+    // affords, not the 40,000 characters it used to be allowed (#9170).
+    it('hands a built-in web tool the budget of the active model context window', async () => {
+      webTool.executeWebTool.mockReset()
+      webTool.executeWebTool.mockResolvedValue({ content: 'page' })
+      renderComponent()
+
+      const onToolCall = (
+        h as { capturedOnToolCall: (arg: unknown) => Promise<void> }
+      ).capturedOnToolCall
+      await act(async () => {
+        await onToolCall({
+          toolCall: {
+            toolCallId: 'tcw',
+            toolName: 'web_fetch',
+            input: { url: 'https://example.com' },
+          },
+        })
+      })
+      await act(async () => {
+        await finishWithToolCalls()
+      })
+
+      expect(webTool.executeWebTool).toHaveBeenCalledTimes(1)
+      const [name, input, options] = webTool.executeWebTool.mock.calls[0]
+      expect(name).toBe('web_fetch')
+      expect(input).toEqual({ url: 'https://example.com' })
+      // 4096-token window in the harness: a fraction of it, not the whole thing.
+      expect(options.maxOutputChars).toBeGreaterThan(0)
+      expect(options.maxOutputChars).toBeLessThan(4096 * 3.5)
     })
 
     // A model can request several tools in one turn. They arrive together but
@@ -1416,6 +2274,61 @@ describe('ThreadDetail route', () => {
         unmount()
 
         expect(cancel).not.toHaveBeenCalled()
+      })
+
+      // Deleting the thread is the one other way a running call ends: its result
+      // would have nowhere to go.
+      it('deleting the thread cancels its running MCP call', async () => {
+        h.appStateState.mcpToolNames = new Set(['fetch'])
+        const cancel = vi.fn().mockResolvedValue(undefined)
+        hub.mcp = () =>
+          ({
+            callToolWithCancellation: () => ({
+              promise: new Promise(() => {}),
+              cancel,
+              token: 't',
+            }),
+          }) as never
+
+        renderComponent()
+        await arrive('tcA')
+        await act(async () => {
+          await finishWithToolCalls()
+        })
+        expect(cancel).not.toHaveBeenCalled()
+        await act(async () => {
+          h.removeChatSession('thread-1')
+        })
+
+        expect(cancel).toHaveBeenCalledTimes(1)
+      })
+
+      // The left thread's finished cards unmount, so their runtime state goes;
+      // a call its loop is still running stays for its return, and another
+      // thread's state is not touched.
+      it("leaving a thread releases only its own settled runtime state", async () => {
+        const runtime = useToolCallRuntime.getState()
+        runtime.enqueue(['a-done', 'a-running'], 'thread-1')
+        runtime.markRunning('a-done')
+        runtime.markSettled('a-done')
+        runtime.markRunning('a-running')
+        runtime.enqueue(['b-done'], 'thread-3')
+        runtime.markRunning('b-done')
+        runtime.markSettled('b-done')
+        const Component = Route.component as React.ComponentType
+
+        try {
+          const { rerender } = renderComponent()
+          h.routeParams.threadId = 'thread-2'
+          rerender(<Component />)
+        } finally {
+          h.routeParams.threadId = 'thread-1'
+        }
+
+        const { timings } = useToolCallRuntime.getState()
+        expect(timings['a-done']).toBeUndefined()
+        expect(timings['a-running']?.startedAt).toBeDefined()
+        expect(timings['b-done']).toBeDefined()
       })
 
       // A turn of a thread that was left can finish in the background, after
@@ -1630,6 +2543,7 @@ describe('ThreadDetail route', () => {
         ])
         h.chatSessionsState.sessions = {
           'thread-1': {
+            transport: { getTurnModelSelection: () => null },
             chat: {
               messages: [
                 {
@@ -1698,6 +2612,7 @@ describe('ThreadDetail route', () => {
         ])
         h.chatSessionsState.sessions = {
           'thread-1': {
+            transport: { getTurnModelSelection: () => null },
             chat: {
               messages: [
                 {
@@ -1767,6 +2682,7 @@ describe('ThreadDetail route', () => {
         // Live: the result has just landed, and a second call is unfinished.
         h.chatSessionsState.sessions = {
           'thread-1': {
+            transport: { getTurnModelSelection: () => null },
             chat: {
               messages: [
                 { id: 'u1', role: 'user', parts: [{ type: 'text', text: 'go' }] },
@@ -1820,9 +2736,9 @@ describe('ThreadDetail route', () => {
         }
       })
 
-      // Leaving the thread resolves a pending approval as denied. It must be
+      // Deleting the thread resolves a pending approval as denied. It must be
       // recorded, or the call stays "Running" with nothing running, but not as a
-      // refusal by the user: the model reads this on the next turn.
+      // refusal by the user.
       it('records a cut-short approval as the chat closing, not a user denial', async () => {
         h.appStateState.mcpToolNames = new Set(['fetch'])
         let decide: (approved: boolean) => void = () => {}
@@ -1831,12 +2747,17 @@ describe('ThreadDetail route', () => {
         )
         h.mockAddToolOutput.mockClear()
 
-        const { unmount } = renderComponent()
+        renderComponent()
         await arrive('tcA')
         await act(async () => {
           await finishWithToolCalls()
         })
-        unmount()
+        await act(async () => {
+          h.removeChatSession('thread-1')
+        })
+        expect(h.toolApprovalState.clearPendingForThread).toHaveBeenCalledWith(
+          'thread-1'
+        )
         await act(async () => {
           decide(false)
         })
@@ -1850,67 +2771,100 @@ describe('ThreadDetail route', () => {
         )
       })
 
-      // No reply follows once the thread is left, and a reply is what rewrites a
-      // stored turn. Without a rewrite here the call reloads as "Running".
-      it('stores the outcome of a call cut short by leaving the thread', async () => {
+      // #9311: leaving a thread while its tool call runs must not end the turn.
+      // The call's result lands and the reply continues: the follow-up check,
+      // which the SDK runs as the result lands, still says to send.
+      it('leaving the thread lets the turn continue after its tool call', async () => {
+        h.appStateState.mcpToolNames = new Set(['fetch'])
+        let finish: (r: unknown) => void = () => {}
+        hub.mcp = () =>
+          ({
+            callToolWithCancellation: () => ({
+              promise: new Promise((resolve) => (finish = resolve)),
+              cancel: vi.fn().mockResolvedValue(undefined),
+              token: 't',
+            }),
+          }) as never
+        const Component = Route.component as React.ComponentType
+
+        try {
+          const { rerender } = renderComponent()
+          const followUpA = (h as any).capturedSendAutomaticallyWhen
+          const followUps: boolean[] = []
+          h.mockAddToolOutput.mockImplementation(() => {
+            followUps.push(followUpA({ messages: [] }))
+          })
+          await arrive('tcA')
+          await act(async () => {
+            await finishWithToolCalls()
+          })
+
+          h.routeParams.threadId = 'thread-2'
+          rerender(<Component />)
+          await act(async () => {
+            finish({ error: '', content: [{ type: 'text', text: 'ok' }] })
+          })
+
+          expect(h.mockAddToolOutput).toHaveBeenCalledWith(
+            expect.objectContaining({ toolCallId: 'tcA', output: expect.anything() })
+          )
+          expect(followUps).toEqual([true])
+        } finally {
+          h.routeParams.threadId = 'thread-1'
+          h.mockAddToolOutput.mockReset()
+        }
+      })
+
+      // An approval the left thread waits on stays pending, so the user can
+      // answer it on return; the call then runs and the reply continues.
+      it('leaving the thread keeps its pending approval answerable', async () => {
         h.appStateState.mcpToolNames = new Set(['fetch'])
         let decide: (approved: boolean) => void = () => {}
         h.toolApprovalState.requestApproval = vi.fn(
           () => new Promise<boolean>((resolve) => (decide = resolve))
         )
-        h.messagesState.getMessages = vi.fn(() => [
-          { id: 'a-tc', role: 'assistant', content: [], metadata: {} },
-        ])
-        h.chatSessionsState.sessions = {
-          'thread-1': {
-            chat: {
-              messages: [
-                {
-                  id: 'a-tc',
-                  role: 'assistant',
-                  parts: [
-                    {
-                      type: 'tool-fetch',
-                      toolCallId: 'tcA',
-                      input: {},
-                      state: 'output-error',
-                      errorText: 'Tool call cancelled: the chat was closed before it ran.',
-                    },
-                  ],
-                },
-                // The user came back and started another turn meanwhile.
-                {
-                  id: 'a-new',
-                  role: 'assistant',
-                  parts: [{ type: 'text', text: 'a newer turn' }],
-                },
-              ],
+        const started: string[] = []
+        hub.mcp = () =>
+          ({
+            callToolWithCancellation: (call: any) => {
+              started.push(call.toolName)
+              return {
+                promise: Promise.resolve({ error: '', content: [] }),
+                cancel: vi.fn().mockResolvedValue(undefined),
+                token: 't',
+              }
             },
-          },
-        }
-        h.messagesState.updateMessage.mockClear()
+          }) as never
+        h.mockAddToolOutput.mockClear()
+        const Component = Route.component as React.ComponentType
 
         try {
-          const { unmount } = renderComponent()
+          const { rerender } = renderComponent()
           await arrive('tcA')
           await act(async () => {
             await finishWithToolCalls()
           })
-          unmount()
-          await act(async () => {
-            decide(false)
-          })
-        } finally {
-          h.chatSessionsState.sessions = {}
-        }
 
-        const stored = h.messagesState.updateMessage.mock.calls
-          .map((c: any[]) => c[0])
-          .find((m: any) => m.id === 'a-tc')
-        expect(stored.metadata.toolErrors).toEqual({
-          tcA: expect.stringContaining('chat was closed'),
-        })
-        expect(stored.metadata.stopped).toBeUndefined()
+          h.routeParams.threadId = 'thread-2'
+          rerender(<Component />)
+          expect(h.toolApprovalState.clearPendingForThread).not.toHaveBeenCalled()
+
+          h.routeParams.threadId = 'thread-1'
+          rerender(<Component />)
+          await act(async () => {
+            decide(true)
+          })
+
+          expect(started).toEqual(['fetch'])
+          expect(h.mockAddToolOutput).toHaveBeenCalledWith(
+            expect.objectContaining({ toolCallId: 'tcA' })
+          )
+          expect(h.mockAddToolOutput).not.toHaveBeenCalledWith(
+            expect.objectContaining({ state: 'output-error' })
+          )
+        } finally {
+          h.routeParams.threadId = 'thread-1'
+        }
       })
 
       // The approval promises are shared by every thread's loop. A thread whose
@@ -1964,12 +2918,14 @@ describe('ThreadDetail route', () => {
         )
         h.mockAddToolOutput.mockClear()
 
-        const { unmount } = renderComponent()
+        renderComponent()
         await arrive('tcA', 'tcB')
         await act(async () => {
           await finishWithToolCalls()
         })
-        unmount()
+        await act(async () => {
+          h.removeChatSession('thread-1')
+        })
         await act(async () => {
           decide.tcA(false)
         })
@@ -2018,6 +2974,244 @@ describe('ThreadDetail route', () => {
         expect(runtime.queue).toEqual([])
         expect(runtime.timings['tcA']?.startedAt).toBeUndefined()
         expect(runtime.timings['tcA']?.endedAt).toBeDefined()
+      })
+    })
+
+    describe('extension tools', () => {
+      const wireName = 'x_acme_one__echo'
+      const extToolCall = (id: string) => ({
+        toolCall: { toolCallId: id, toolName: wireName, input: { text: 'hi' } },
+      })
+      beforeEach(() => {
+        h.appStateState.extensionTools = [
+          {
+            wireName,
+            extensionId: 'acme.one',
+            name: 'echo',
+            server: 'ext:acme.one',
+          },
+        ]
+        extensionHost.callTool.mockReset()
+      })
+
+      it('asks for approval under the extension and runs the tool in its host', async () => {
+        extensionHost.callTool.mockResolvedValue({
+          content: [{ type: 'text', text: 'HI' }],
+        })
+        renderComponent()
+        await act(async () => {
+          await (h as any).capturedOnToolCall(extToolCall('te1'))
+        })
+        await act(async () => {
+          await finishWithToolCalls()
+        })
+
+        expect(h.toolApprovalState.requestApproval).toHaveBeenCalledWith(
+          'te1',
+          wireName,
+          'thread-1',
+          'ext:acme.one',
+          { origin: 'extension' }
+        )
+        // The host runs it, so the approval is used up before it does.
+        expect(consent.consume).toHaveBeenCalledWith(
+          'thread-1',
+          'te1',
+          wireName,
+          'ext:acme.one',
+          'extension'
+        )
+        expect(extensionHost.callTool).toHaveBeenCalledWith(
+          'acme.one',
+          'echo',
+          { text: 'hi' },
+          expect.objectContaining({ signal: expect.any(AbortSignal) })
+        )
+        expect(h.mockAddToolOutput).toHaveBeenCalledWith(
+          expect.objectContaining({
+            toolCallId: 'te1',
+            output: [{ type: 'text', text: 'HI' }],
+          })
+        )
+      })
+
+      // Approval must be asked of whatever actually runs, and execution
+      // prefers the contributed tool, so a name both claim is the extension's.
+      it('asks as the extension when an MCP tool has the same name, and runs it there', async () => {
+        h.appStateState.mcpToolNames = new Set([wireName])
+        h.appStateState.tools = [{ name: wireName, server: 'mcp-server' }]
+        const mcpCall = vi.fn().mockResolvedValue({ error: '', content: [] })
+        hub.mcp = () =>
+          ({ callToolWithCancellation: cancellable(mcpCall) }) as never
+        extensionHost.callTool.mockResolvedValue({
+          content: [{ type: 'text', text: 'HI' }],
+        })
+        renderComponent()
+        await act(async () => {
+          await (h as any).capturedOnToolCall(extToolCall('te4'))
+        })
+        await act(async () => {
+          await finishWithToolCalls()
+        })
+        expect(h.toolApprovalState.requestApproval).toHaveBeenCalledWith(
+          'te4',
+          wireName,
+          'thread-1',
+          'ext:acme.one',
+          { origin: 'extension' }
+        )
+        expect(extensionHost.callTool).toHaveBeenCalledWith(
+          'acme.one',
+          'echo',
+          { text: 'hi' },
+          expect.objectContaining({ signal: expect.any(AbortSignal) })
+        )
+        expect(mcpCall).not.toHaveBeenCalled()
+      })
+
+      // The approval and the execution act on the origin the call arrived
+      // with: a grant for the MCP tool must not run a contributed tool that
+      // took the name while the prompt was open, and the reverse.
+      it('refuses an MCP-approved call whose name an extension took before it ran', async () => {
+        h.appStateState.extensionTools = []
+        h.appStateState.mcpToolNames = new Set([wireName])
+        h.appStateState.tools = [{ name: wireName, server: 'mcp-server' }]
+        const mcpCall = vi.fn().mockResolvedValue({ error: '', content: [] })
+        hub.mcp = () =>
+          ({ callToolWithCancellation: cancellable(mcpCall) }) as never
+        renderComponent()
+        await act(async () => {
+          await (h as any).capturedOnToolCall(extToolCall('te5'))
+        })
+        expect(h.toolApprovalState.requestApproval).toHaveBeenCalledWith(
+          'te5',
+          wireName,
+          'thread-1',
+          'mcp-server',
+          { origin: 'mcp' }
+        )
+        h.appStateState.extensionTools = [
+          {
+            wireName,
+            extensionId: 'acme.one',
+            name: 'echo',
+            server: 'ext:acme.one',
+          },
+        ]
+        await act(async () => {
+          await finishWithToolCalls()
+        })
+        expect(extensionHost.callTool).not.toHaveBeenCalled()
+        expect(mcpCall).not.toHaveBeenCalled()
+        expect(h.mockAddToolOutput).toHaveBeenCalledWith(
+          expect.objectContaining({
+            state: 'output-error',
+            toolCallId: 'te5',
+            errorText:
+              'Tool call refused: the tool changed while it was waiting for approval.',
+          })
+        )
+      })
+
+      it('refuses an extension-approved call whose extension unloaded before it ran', async () => {
+        h.appStateState.mcpToolNames = new Set([wireName])
+        h.appStateState.tools = [{ name: wireName, server: 'mcp-server' }]
+        const mcpCall = vi.fn().mockResolvedValue({ error: '', content: [] })
+        hub.mcp = () =>
+          ({ callToolWithCancellation: cancellable(mcpCall) }) as never
+        renderComponent()
+        await act(async () => {
+          await (h as any).capturedOnToolCall(extToolCall('te6'))
+        })
+        h.appStateState.extensionTools = []
+        await act(async () => {
+          await finishWithToolCalls()
+        })
+        expect(extensionHost.callTool).not.toHaveBeenCalled()
+        expect(mcpCall).not.toHaveBeenCalled()
+        expect(h.mockAddToolOutput).toHaveBeenCalledWith(
+          expect.objectContaining({
+            state: 'output-error',
+            toolCallId: 'te6',
+            errorText:
+              'Tool call refused: the tool changed while it was waiting for approval.',
+          })
+        )
+      })
+
+      // The host refuses a call approved for a replaced handler binding, so
+      // the route must hand it the generation the tool was advertised with.
+      it('passes the advertised binding generation to callTool for an approved tool', async () => {
+        h.appStateState.extensionTools = [
+          {
+            wireName,
+            extensionId: 'acme.one',
+            name: 'echo',
+            server: 'ext:acme.one',
+            generation: 7,
+          },
+        ]
+        extensionHost.callTool.mockResolvedValue({
+          content: [{ type: 'text', text: 'HI' }],
+        })
+        renderComponent()
+        await act(async () => {
+          await (
+            h as unknown as {
+              capturedOnToolCall: (call: unknown) => Promise<void>
+            }
+          ).capturedOnToolCall(extToolCall('te7'))
+        })
+        await act(async () => {
+          await finishWithToolCalls()
+        })
+        expect(extensionHost.callTool).toHaveBeenCalledTimes(1)
+        expect(extensionHost.callTool).toHaveBeenCalledWith(
+          'acme.one',
+          'echo',
+          { text: 'hi' },
+          expect.objectContaining({ generation: 7 })
+        )
+      })
+
+      it('does not run a denied extension tool', async () => {
+        h.toolApprovalState.requestApproval = vi.fn().mockResolvedValue(false)
+        renderComponent()
+        await act(async () => {
+          await (h as any).capturedOnToolCall(extToolCall('te2'))
+        })
+        await act(async () => {
+          await finishWithToolCalls()
+        })
+        expect(extensionHost.callTool).not.toHaveBeenCalled()
+      })
+
+      it('Stop aborts the signal the extension call was given', async () => {
+        let signal: AbortSignal | undefined
+        extensionHost.callTool.mockImplementation(
+          (_e: string, _n: string, _i: unknown, opts: { signal: AbortSignal }) => {
+            signal = opts.signal
+            return new Promise(() => {})
+          }
+        )
+        h.mockAddToolOutput.mockClear()
+        renderComponent()
+        await act(async () => {
+          await (h as any).capturedOnToolCall(extToolCall('te3'))
+        })
+        await act(async () => {
+          await finishWithToolCalls()
+        })
+        expect(signal?.aborted).toBe(false)
+        await act(async () => {
+          screen.getByTestId('chat-stop').click()
+        })
+        expect(signal?.aborted).toBe(true)
+        expect(h.mockAddToolOutput).not.toHaveBeenCalled()
+        expect(h.appStateState.setThreadBusy).toHaveBeenLastCalledWith(
+          'thread-1',
+          false
+        )
       })
     })
 
