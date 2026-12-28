@@ -72,7 +72,7 @@ impl ServedTools {
         match tool.capability {
             Capability::Exec => self.allow_exec,
             // A `Write` tool with no path argument is a workspace tool
-            // (`memory_write`, `skill_write`): it writes into the agent's own
+            // (`skill_write`): it writes into the agent's own
             // store by sanitized name and can never reach a project file, so it
             // belongs to the memory/skill set rather than the mutating one.
             Capability::Write => self.allow_write || tool.path_args.is_empty(),
@@ -104,6 +104,8 @@ pub struct ServeOptions {
     pub scratch_root: Option<PathBuf>,
     /// Which tools are offered. See [`ServedTools`].
     pub served: ServedTools,
+    /// Backend for `web_search`/`web_fetch`. `None` keeps the default.
+    pub web_search: Option<tauri_plugin_websearch::provider::WebSearchConfig>,
 }
 
 impl ServeOptions {
@@ -120,6 +122,7 @@ impl ServeOptions {
             sandbox: true,
             scratch_root: None,
             served: ServedTools::default(),
+            web_search: None,
         }
     }
 }
@@ -206,7 +209,8 @@ impl JanToolServer {
             &self.opts.project_root,
             &self.opts.enabled_skills,
         ))
-        .with_skill_user_root(self.opts.user_store_root.as_deref());
+        .with_skill_user_root(self.opts.user_store_root.as_deref())
+        .with_web_search(self.opts.web_search.as_ref());
         if let Some(scratch) = self.opts.scratch_root.as_deref() {
             ctx = ctx.with_scratch_root(scratch);
         }
@@ -254,11 +258,27 @@ impl JanToolServer {
             Decision::HardDeny(DenyReason::Policy) => {
                 return (format!("ERROR: tool '{name}' is denied by policy"), Vec::new())
             }
-            Decision::HardDeny(DenyReason::Hidden) => {
+            Decision::HardDeny(DenyReason::TooComplex) => {
                 return (
                     format!(
-                        "ERROR: tool '{name}' was refused: the Jan home (~/.jan) is hidden. \
-                         Use the memory_* and skill_* tools instead."
+                        "ERROR: tool '{name}' was refused: the command or path is too large or \
+                         deeply nested to check; split it or shorten the path, or write a \
+                         long script to a file and run that"
+                    ),
+                    Vec::new(),
+                )
+            }
+            // No held shell cwd here, so `HiddenShellCwd` never comes up.
+            Decision::HardDeny(DenyReason::Hidden | DenyReason::HiddenShellCwd) => {
+                let offered: Vec<&str> = tauri_plugin_agent_tools::tools::JAN_HOME_TOOLS
+                    .into_iter()
+                    .filter(|t| self.opts.served.is_served(t))
+                    .collect();
+                return (
+                    tauri_plugin_agent_tools::tools::hidden_home_refusal(
+                        name,
+                        "was refused: the Jan home",
+                        &offered,
                     ),
                     Vec::new(),
                 )

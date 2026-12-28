@@ -14,7 +14,8 @@
  */
 
 import { fs, joinPath } from '@janhq/core'
-import { invoke } from '@tauri-apps/api/core'
+import { findModelEntries } from './model-tree'
+import { parseLoadMode } from './load-mode'
 import type { LlamacppConfig, ModelConfig } from '@janhq/tauri-plugin-llamacpp-api'
 
 // ModelConfig is intentionally widened — model.yml may carry extra fields like
@@ -27,6 +28,7 @@ type ModelYaml = ModelConfig & {
   flash_attn?: string
   cache_type_k?: string
   cache_type_v?: string
+  load_mode?: string
   parallel?: number
   cont_batching?: boolean
   pooling?: 'none' | 'mean' | 'cls' | 'last' | 'rank'
@@ -47,9 +49,14 @@ type ModelYaml = ModelConfig & {
   spec_draft_n_max?: number
   spec_draft_n_min?: number
   spec_draft_p_min?: number
+  spec_draft_sampling?: string
+  spec_draft_n_ubatch?: number
   cpu_moe?: boolean
   n_cpu_moe?: number
   n_cpu_ffn?: number
+  moe_cache_mib?: number
+  moe_cache_cpu_share?: number
+  expert_count?: number
   no_kv_offload?: boolean
   override_tensor?: string
   mmproj_offload?: boolean
@@ -109,6 +116,13 @@ const SPEC_TYPES = new Set([
   'draft-dspark',
 ])
 const DEFAULT_SPEC_TYPE = 'draft-mtp'
+
+/**
+ * The non-default `--spec-draft-sampling` mode (common/arg.cpp, added in
+ * 0.7.0). `greedy` is upstream's default and is never written, so a model
+ * keeps tracking it.
+ */
+const NON_DEFAULT_DRAFT_SAMPLING = 'probabilistic'
 
 /**
  * A built-in template name (`chatml`, `llama3`, ...) as opposed to a template
@@ -175,37 +189,10 @@ export async function generatePreset(
     await fs.mkdir(modelsDir)
   }
 
-  // DFS for any directory containing model.yml — mirrors the logic in
-  // index.ts:list() so nested model IDs (e.g. "huggingface/foo") work.
-  const modelEntries: { modelId: string; configPath: string }[] = []
-  const stack: string[] = [modelsDir]
-  while (stack.length > 0) {
-    const currentDir = stack.pop() as string
-    const modelConfigPath = await joinPath([currentDir, 'model.yml'])
-    if (await fs.existsSync(modelConfigPath)) {
-      // +1 to drop leading separator. NOTE: matches index.ts behavior; not
-      // Windows-`\\`-aware, same trade-off as the existing list() impl.
-      const modelId = currentDir.slice(modelsDir.length + 1)
-      if (modelId.length > 0) {
-        modelEntries.push({ modelId, configPath: modelConfigPath })
-      }
-      continue
-    }
-    let children: string[] = []
-    try {
-      children = await fs.readdirSync(currentDir)
-    } catch {
-      continue
-    }
-    for (const child of children) {
-      try {
-        const stat = await fs.fileStat(child)
-        if (stat?.isDirectory) stack.push(child)
-      } catch {
-        /* ignore unreadable entries */
-      }
-    }
-  }
+  // A model.yml at the models root itself has no ID to key a section on.
+  const modelEntries = (await findModelEntries(modelsDir)).filter(
+    (e) => e.modelId.length > 0
+  )
 
   modelEntries.sort((a, b) => a.modelId.localeCompare(b.modelId))
 
@@ -351,9 +338,9 @@ export async function generatePreset(
     lines.push(`n-cpu-ffn = ${Math.floor(config.n_cpu_ffn)}`)
   }
   // no-kv-offload default = false (the cache is offloaded). Spelled negatively
-  // to match llama.cpp's own flag and the existing no_mmap setting.
+  // to match llama.cpp's own flag.
   // common_preset's parse_bool_arg recognises `no-kv-offload` as the negated
-  // half of the kv-offload pair (arg.cpp:2403-2410) and inverts it, so `true`
+  // half of the kv-offload pair (arg.cpp:2417-2424) and inverts it, so `true`
   // here does disable offloading.
   if (config.no_kv_offload === true) {
     lines.push('no-kv-offload = true')
@@ -408,16 +395,11 @@ export async function generatePreset(
   }
   // `--mlock`, `--mmap`/`--no-mmap` and `--direct-io` were deprecated aliases of
   // the single params.load_mode field and were deleted outright in 0.4.1, so
-  // `load-mode` is now the only spelling llama.cpp understands. Jan keeps the two
-  // familiar toggles in its settings and derives that one key from them.
-  const wantsMlock = config.mlock === true
-  const wantsNoMmap = config.no_mmap === true
-  if (wantsMlock || wantsNoMmap) {
-    const loadMode = wantsMlock
-      ? wantsNoMmap
-        ? 'mlock'
-        : 'mmap+mlock'
-      : 'none'
+  // `load-mode` is the only spelling llama.cpp understands. default = auto, so
+  // only a non-auto value is named here; a model section can still name `auto`
+  // to opt out of a non-auto global.
+  const loadMode = parseLoadMode(config.load_mode)
+  if (loadMode !== null && loadMode !== 'auto') {
     lines.push(`load-mode = ${loadMode}`)
   }
   // rope-scaling default is UNSPECIFIED (let the model decide), not 'none'.
@@ -461,8 +443,8 @@ export async function generatePreset(
     lines.push(`cache-ram = ${Math.floor(config.cache_ram)}`)
   }
   // lazy-mode default = auto (on for arch-marked tensors above 4 GiB). Needs
-  // mmap, so it is silently inert with `no_mmap` on; `off` is the pre-0.4.0
-  // behaviour of always keeping those tensors resident.
+  // mmap, so it is silently inert under a load-mode that does not map the file;
+  // `off` is the pre-0.4.0 behaviour of always keeping those tensors resident.
   if (config.lazy_mode === 'on' || config.lazy_mode === 'off') {
     lines.push(`lazy-mode = ${config.lazy_mode}`)
   }
@@ -519,11 +501,17 @@ export async function generatePreset(
   lines.push('')
 
   // ---------- per-model sections ----------
+  const moeCacheAllowed =
+    config.split_mode !== 'tensor' &&
+    !(
+      typeof config.device === 'string' &&
+      config.device.trim().toLowerCase() === 'none'
+    )
   let embeddingCount = 0
   for (const { modelId, configPath } of modelEntries) {
     let mc: ModelYaml
     try {
-      mc = await invoke<ModelYaml>('read_yaml', { path: configPath })
+      mc = await fs.readYaml<ModelYaml>(configPath)
     } catch {
       // Skip unreadable model entries rather than aborting the whole preset.
       continue
@@ -655,6 +643,12 @@ export async function generatePreset(
       lines.push('parallel = 1')
       if (kvUnifiedIsAuto) lines.push('kv-unified = true')
     }
+    // Unlike [*], `auto` is emitted: it is a real override of a non-auto
+    // global. Unset (empty in the UI) means inherit, so nothing is written.
+    const modelLoadMode = parseLoadMode(mc.load_mode)
+    if (modelLoadMode !== null) {
+      lines.push(`load-mode = ${modelLoadMode}`)
+    }
     if (mc.cont_batching === false) {
       lines.push('cont-batching = false')
     }
@@ -680,6 +674,32 @@ export async function generatePreset(
     }
     if (typeof mc.n_cpu_ffn === 'number' && mc.n_cpu_ffn > 0) {
       lines.push(`n-cpu-ffn = ${Math.floor(mc.n_cpu_ffn)}`)
+    }
+    // moe-cache-mib default = 0 (off): a GPU cache for the experts that
+    // cpu-moe / n-cpu-moe keep in host memory, added in 0.7.0. Per-model only,
+    // never in [*]: llama.cpp refuses to load a model without experts when it
+    // is set ("MoE cache requires a MoE model", llama-moe-cache.cpp), so an
+    // engine-wide value would break every dense and embedding model. For the
+    // same reason it is emitted only when the GGUF declares experts
+    // (`expert_count`, recorded at import); a model whose count is not yet
+    // known is treated as dense, since that only skips the cache. The same
+    // file also throws under tensor split mode and with no GPU backend, so the
+    // key is dropped where the preset can see either: it would only turn a
+    // working CPU-offloaded load into a failed one.
+    if (
+      moeCacheAllowed &&
+      typeof mc.expert_count === 'number' &&
+      mc.expert_count > 0 &&
+      typeof mc.moe_cache_mib === 'number' &&
+      Number.isFinite(mc.moe_cache_mib) &&
+      mc.moe_cache_mib > 0
+    ) {
+      lines.push(`moe-cache-mib = ${Math.floor(mc.moe_cache_mib)}`)
+      // Read only while building that cache; the parser throws outside [0, 1].
+      const share = mc.moe_cache_cpu_share
+      if (typeof share === 'number' && share > 0 && share <= 1) {
+        lines.push(`moe-cache-cpu-share = ${share}`)
+      }
     }
     if (mc.no_kv_offload === true) {
       // INI key is the negated form; parse_bool_arg flips it server-side.
@@ -722,6 +742,19 @@ export async function generatePreset(
         mc.spec_draft_p_min <= 1
       ) {
         lines.push(`spec-draft-p-min = ${mc.spec_draft_p_min}`)
+      }
+      // Both added in 0.7.0. Upstream throws on an unknown sampling mode or a
+      // negative ubatch, which would abort the load, so anything else is
+      // dropped; 0 means "same as ubatch-size".
+      if (mc.spec_draft_sampling === NON_DEFAULT_DRAFT_SAMPLING) {
+        lines.push(`spec-draft-sampling = ${NON_DEFAULT_DRAFT_SAMPLING}`)
+      }
+      if (
+        typeof mc.spec_draft_n_ubatch === 'number' &&
+        Number.isFinite(mc.spec_draft_n_ubatch) &&
+        mc.spec_draft_n_ubatch > 0
+      ) {
+        lines.push(`spec-draft-n-ubatch = ${Math.floor(mc.spec_draft_n_ubatch)}`)
       }
     }
 
