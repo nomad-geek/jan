@@ -69,12 +69,13 @@ jobs:
           fi
 
       # Straight from upstream: syncing a fork does not copy tags, and the
-      # fork's own copy of a tag is not what upstream released.
+      # fork's own copy of a tag is not what upstream released. Full ref names,
+      # so a branch named like the tag (or a tag named main) is never built.
       - name: Check out the upstream tag
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
           repository: janhq/jan
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.tag == 'main' && 'refs/heads/main' || format('refs/tags/{0}', inputs.tag) }}
           path: jan
           fetch-depth: 1
           persist-credentials: false
@@ -230,6 +231,12 @@ jobs:
       # The engine builds every ggml ARM variant. The SME ones (armv9.2_*) need
       # GCC 14; 22.04's archive has no compiler that knows +sme, so that runner
       # leaves out only those two. Same choice as in llama-backend.
+      #
+      # -mno-outline-atomics: by default GCC calls __aarch64_* helpers for atomics
+      # in baseline ARMv8 code. The engine's archives come last on the worker's
+      # link line, after the only library there that defines the helpers, and GNU
+      # ld does not go back for them. With the flag the atomics are inline. CMake
+      # and the cc crate both take it from CFLAGS/CXXFLAGS.
       - name: Set up the engine toolchain
         if: needs.prepare.outputs.layout == 'engine'
         run: |
@@ -247,6 +254,7 @@ jobs:
               exit 1
               ;;
           esac
+          { echo "CFLAGS=-mno-outline-atomics"; echo "CXXFLAGS=-mno-outline-atomics"; } >>"$GITHUB_ENV"
 
       - name: Prepare the engine source
         if: needs.prepare.outputs.layout == 'engine'

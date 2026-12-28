@@ -102,6 +102,13 @@ SME variants on `ubuntu-22.04-arm`. `prepare-engine.sh` fetches the source and
 lists the variants it declares; the build fails if one is missing from the
 AppImage.
 
+The build sets `CFLAGS` and `CXXFLAGS` to `-mno-outline-atomics`. Without it GCC
+calls helper functions for atomic operations, and GNU ld cannot resolve them when
+Cargo links the worker. The CPU variants from `armv8.2` up use the CPU's own
+atomic instructions (LSE) either way. The code around them targets plain ARMv8
+and uses load/store-exclusive loops, which work on every CPU but are slower than
+LSE when many threads compete for the same value.
+
 ### The llama.cpp backend (Jan 0.8.4 and earlier)
 
 Jan 0.8.4 and earlier download their llama.cpp backend on first run from
