@@ -73,7 +73,12 @@ model = $SMOKE/stories15M-q4_0.gguf
 ctx-size = 256
 EOF
 
-"$WORKER" --preset preset.ini >worker.json 2>worker.log &
+# The worker shuts down when its stdin reaches EOF, and a background job's stdin
+# is /dev/null. Hold a pipe open on fd 3 for as long as this script runs, as the
+# app does; the worker must not inherit fd 3, or it would keep its own pipe open.
+mkfifo worker.stdin
+exec 3<>worker.stdin
+"$WORKER" --preset preset.ini <worker.stdin >worker.json 2>worker.log 3>&- &
 WORKER_PID=$!
 trap 'kill "$WORKER_PID" 2>/dev/null || true' EXIT
 
