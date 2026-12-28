@@ -16,8 +16,8 @@ it (syncing a fork does not copy tags).
 
 | Input | Default | Meaning |
 |---|---|---|
-| `tag` | `v0.8.4` | Upstream tag to build, or `main` to try the next release's layout (never published) |
-| `llama_cpp_tag` | `b9967` | `janhq/llama.cpp` release built as the backend (releases that download their backend only) |
+| `tag` | `v0.8.8` | Upstream tag to build, or `main` to try the unreleased source (never published) |
+| `llama_cpp_tag` | `b9967` | `janhq/llama.cpp` release built as the backend (Jan 0.8.4 and earlier only; ignored otherwise) |
 | `runner` | `ubuntu-24.04-arm` | Build host; sets the oldest distro the AppImage runs on (below) |
 | `publish` | `true` | Create or update the release `<tag>-linux-arm64` |
 
@@ -26,12 +26,13 @@ appear.
 
 Jobs:
 
-- `prepare` validates the inputs and reads the tag's version and layout.
-- `llama-backend` builds the backend archive (10-20 min).
+- `prepare` validates the inputs and works out the version and layout.
+- `llama-backend` builds the backend archive (10-20 min; Jan 0.8.4 and earlier
+  only, skipped otherwise).
 - `appimage` runs upstream's own `make build` after retargeting it to aarch64
   (40-70 min).
-- `smoke` tests both on a fresh runner.
-- `release` publishes them.
+- `smoke` tests the result on a fresh runner.
+- `release` publishes it.
 
 Every run also keeps the files as workflow artifacts. Rerunning for the same tag
 updates the release in place: it replaces assets of the same name and the notes,
@@ -41,8 +42,17 @@ upstream tag and commit that were built, and the `janhq/llama.cpp` commit.
 
 ### What the build changes
 
-`retarget-sources.sh` rewrites, in the throwaway CI checkout only, the three
-places where upstream's Linux build hardcodes x86_64:
+The changes below are made in the throwaway CI checkout only.
+
+**Version.** The version fields in a tagged source can lag behind the tag: the
+`v0.8.8` source says 0.8.5. For a `vX.Y.Z` tag, `version.mjs` takes the version
+from the tag and writes it into `src-tauri/tauri.conf.json`,
+`src-tauri/Cargo.toml`, `src-tauri/jan-cli/Cargo.toml` (where it exists) and
+`web-app/package.json`, whose version is the one Settings shows. A build from
+`main` keeps the version in the source.
+
+**Architecture.** `retarget-sources.sh` rewrites the three places where upstream's
+Linux build hardcodes x86_64:
 
 - the `bun`/`uv` sidecar names in `scripts/download-bin.mjs`;
 - the linuxdeploy download in `src-tauri/build-utils/shim-linuxdeploy.sh`;
@@ -62,22 +72,49 @@ empty.
 ## Installing
 
 ```sh
-chmod +x Jan_0.8.4_aarch64.AppImage
-./Jan_0.8.4_aarch64.AppImage
+chmod +x Jan_0.8.8_aarch64.AppImage
+./Jan_0.8.8_aarch64.AppImage
 ```
 
 Running an AppImage needs FUSE: on Ubuntu 24.04+ `sudo apt install libfuse2t64
 fuse3`, on 22.04 `sudo apt install libfuse2 fuse`. Without it, run
-`./Jan_0.8.4_aarch64.AppImage --appimage-extract-and-run`.
+`./Jan_0.8.8_aarch64.AppImage --appimage-extract-and-run`.
 
-Check a download with `sha256sum -c Jan_0.8.4_aarch64.AppImage.sha256`.
+Check a download with `sha256sum -c Jan_0.8.8_aarch64.AppImage.sha256`.
 
-### The llama.cpp backend (Jan 0.8.x)
+### Which version is running
 
-Jan 0.8.x downloads its llama.cpp backend on first run from `janhq/llama.cpp`,
-which publishes none for Linux arm64. Without a backend the app opens but cannot
-run a model. The workflow builds one from the same `janhq/llama.cpp` tag the x64
-assets come from, and the release carries it as
+Settings → General shows the app version. The app also records it at startup, in
+its data folder:
+
+```sh
+jq -r .version ~/.local/share/Jan/data/store.json
+```
+
+### The built-in engine (Jan 0.8.5 and later)
+
+Jan 0.8.5 and later compile llama.cpp into a worker program inside the app, so
+there is no backend to install. The workflow builds it CPU-only
+(`JAN_ENGINE_VARIANT=cpu`), from the llama.cpp commit the Jan release pins, with
+every ARM CPU variant ggml has. The variants and their toolchain are the same as
+for the separate backend, described below: GCC 14 on `ubuntu-24.04-arm`, and no
+SME variants on `ubuntu-22.04-arm`. `prepare-engine.sh` fetches the source and
+lists the variants it declares; the build fails if one is missing from the
+AppImage.
+
+The build sets `CFLAGS` and `CXXFLAGS` to `-mno-outline-atomics`. Without it GCC
+calls helper functions for atomic operations, and GNU ld cannot resolve them when
+Cargo links the worker. The CPU variants from `armv8.2` up use the CPU's own
+atomic instructions (LSE) either way. The code around them targets plain ARMv8
+and uses load/store-exclusive loops, which work on every CPU but are slower than
+LSE when many threads compete for the same value.
+
+### The llama.cpp backend (Jan 0.8.4 and earlier)
+
+Jan 0.8.4 and earlier download their llama.cpp backend on first run from
+`janhq/llama.cpp`, which publishes none for Linux arm64. Without a backend the
+app opens but cannot run a model. The workflow builds one from the same
+`janhq/llama.cpp` tag the x64 assets come from, and the release carries it as
 `llama-b9967-bin-linux-arm64.tar.gz`. Install it once:
 
 1. Download `llama-b9967-bin-linux-arm64.tar.gz` from the release.
@@ -106,16 +143,12 @@ release notes then show 6 variants instead of 8. A CPU with SME then gets the
 best non-SME variant it supports: `armv8.6_2` on SVE2 cores, an `armv8.2`
 variant on an SME core without SVE.
 
-Releases after 0.8.x compile the engine into the app. For those the workflow
-detects the layout, builds the engine CPU-only (`JAN_ENGINE_VARIANT=cpu`) and
-skips the separate backend.
-
 ## Limits
 
 - **Oldest distro.** Built on `ubuntu-24.04-arm`, the AppImage needs glibc 2.39:
   Ubuntu 24.04+, Debian 13+. The `ubuntu-22.04-arm` runner gives a glibc 2.35
-  floor (Ubuntu 22.04+, Debian 12+). Its backend leaves out the two SME
-  variants (above).
+  floor (Ubuntu 22.04+, Debian 12+). Its engine or backend leaves out the two
+  SME variants (above).
 - **No auto-update.** To update, rerun the workflow for the new upstream tag,
   and download the new AppImage.
 - **Unsigned.** There is no updater signature, and no upstream signing key.
@@ -168,9 +201,10 @@ the GL stack (`libegl1`, `libgles2`, `libgl1`, `libgl1-mesa-dri`), and
 `gstreamer1.0-plugins-base` (see Host libraries):
 
 - `smoke-appimage.sh` extracts the AppImage and checks the following:
-  - `Jan`, `jan-cli`, `uv` and `bun` are aarch64, and every shared library they
-    need resolves;
-  - `jan-cli --version` reports the tag's version;
+  - the app binary, `uv`, `bun` and, in releases that bundle it, `jan-cli` are
+    aarch64, and every shared library they need resolves;
+  - the version the running app records in `store.json` is the tag's, and so is
+    `jan-cli --version` where there is one;
   - the app stays up for 60 s under Xvfb, both extracted and through the
     AppImage's FUSE runtime, creates its data directory, and its log holds no
     loader error, panic or crash. The two loader-error patterns are not
@@ -183,7 +217,11 @@ the GL stack (`libegl1`, `libgles2`, `libgl1`, `libgl1-mesa-dri`), and
     does a panic or segfault wherever it appears, records included; every
     other line (the dynamic loader's own stderr, libepoxy's `dlopen`
     failures) is still checked for loader errors too.
-- `smoke-backend.sh` checks the backend file name against Jan's own pattern. It
+- `smoke-engine.sh` (Jan 0.8.5 and later) checks that `jan-llama-worker` sits
+  beside exactly the CPU variant modules the build declared, and that they all
+  resolve their libraries. It then serves the model described below with the
+  worker and generates tokens.
+- `smoke-backend.sh` (Jan 0.8.4 and earlier) checks the backend file name against Jan's own pattern. It
   unpacks the archive into the layout Jan installs to and checks that
   `llama-server` resolves its libraries through its own rpath. It checks that
   the archive holds exactly the CPU variant modules in `llama-variants.txt`,
@@ -199,10 +237,14 @@ uploads `appimage-debug`.
 | File | Purpose |
 |---|---|
 | `retarget-sources.sh` | Rewrites the three x86_64 pins in the checked-out tag |
+| `version.mjs` | Validates the tag, works out the version, and writes it into the checked-out tag |
+| `version.test.mjs` | Tests for `version.mjs` |
+| `prepare-engine.sh` | Fetches the built-in engine's llama.cpp source and lists its ARM CPU variants |
 | `build-llama-backend.sh` | Builds `janhq/llama.cpp` as `llama-<tag>-bin-linux-arm64.tar.gz`, with every ARM CPU variant |
 | `verify-bundle.sh` | Checks the built bundle and names the AppImage `Jan_<version>_aarch64.AppImage` |
 | `smoke-appimage.sh` | AppImage smoke test |
+| `smoke-engine.sh` | Built-in engine smoke test with real inference |
 | `smoke-backend.sh` | Backend smoke test with real inference |
 
-`.test-tiers.json` at the repo root lints these scripts with shellcheck and the
-workflow with actionlint.
+`.test-tiers.json` at the repo root lints the shell scripts with shellcheck and
+the workflow with actionlint, and runs the tests for `version.mjs`.

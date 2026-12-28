@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Smoke-tests a Jan aarch64 AppImage on a clean host (no -dev packages).
 #
-# Extracts it, checks that the app binary and its sidecars (jan-cli, uv, bun)
-# are aarch64 with every shared library resolved, checks their versions, then
-# launches the app under Xvfb twice: extracted, and through the AppImage's own
-# FUSE runtime. A launch passes if the app is still running when the timeout
-# hits and its log holds no loader error, panic or crash.
+# Extracts it, checks that the app binary and its sidecars (uv, bun, and jan-cli
+# in releases that bundle it) are aarch64 with every shared library resolved,
+# then launches the app under Xvfb twice: extracted, and through the AppImage's
+# own FUSE runtime. A launch passes if the app is still running when the timeout
+# hits and its log holds no loader error, panic or crash. The version the
+# running app records, and jan-cli's, must be the expected one.
 #
 # Usage: smoke-appimage.sh <appimage> <expected-version>
 set -euo pipefail
@@ -48,12 +49,22 @@ chmod +x "$APPIMAGE"
   exit 1
 }
 ROOT="$SMOKE/squashfs-root"
-for f in AppRun usr/bin/Jan; do
-  [ -e "$ROOT/$f" ] || {
-    echo "::error::$f missing from the AppImage"
-    exit 1
-  }
+[ -e "$ROOT/AppRun" ] || {
+  echo "::error::AppRun missing from the AppImage"
+  exit 1
+}
+# The main binary's name differs between releases.
+JAN=""
+for name in Jan-Desktop Jan; do
+  if [ -e "$ROOT/usr/bin/$name" ]; then
+    JAN="$ROOT/usr/bin/$name"
+    break
+  fi
 done
+[ -n "$JAN" ] || {
+  echo "::error::neither usr/bin/Jan-Desktop nor usr/bin/Jan is in the AppImage"
+  exit 1
+}
 
 # find_one <name>: the single regular file of that name inside the AppImage.
 find_one() {
@@ -70,13 +81,18 @@ find_one() {
   printf '%s\n' "$hits" | sort | head -n 1
 }
 
-JAN="$ROOT/usr/bin/Jan"
-JAN_CLI=$(find_one jan-cli)
 UV=$(find_one uv)
 BUN=$(find_one bun)
+BINARIES=("$JAN" "$UV" "$BUN")
+# Only some releases bundle the CLI.
+JAN_CLI=""
+if [ -n "$(find "$ROOT" -type f -name jan-cli)" ]; then
+  JAN_CLI=$(find_one jan-cli)
+  BINARIES+=("$JAN_CLI")
+fi
 
 declare -A ARCH_OK LDD_OK VERSION_OUT
-for bin in "$JAN" "$JAN_CLI" "$UV" "$BUN"; do
+for bin in "${BINARIES[@]}"; do
   name=${bin#"$ROOT"/}
   if file -L "$bin" | grep -q 'ARM aarch64'; then
     ARCH_OK[$name]=yes
@@ -105,12 +121,16 @@ version_of() {
     fail "$1 --version exited non-zero: $out"
   fi
 }
-version_of jan-cli "$JAN_CLI"
 version_of uv "$UV"
 version_of bun "$BUN"
-VERSION_OUT[usr/bin/Jan]="(no --version)"
-if [ "${VERSION_OUT[jan-cli]}" = "FAILED" ] || ! grep -qF -- "$VERSION" <<<"${VERSION_OUT[jan-cli]}"; then
-  fail "jan-cli --version is '${VERSION_OUT[jan-cli]}', expected it to contain $VERSION"
+if [ -n "$JAN_CLI" ]; then
+  version_of jan-cli "$JAN_CLI"
+  # A whole word: 0.8.8 must not pass for 0.8.80 or 0.8.8-beta.
+  if [[ " ${VERSION_OUT[jan-cli]} " != *" $VERSION "* ]]; then
+    fail "jan-cli --version is '${VERSION_OUT[jan-cli]}', expected $VERSION"
+  fi
+else
+  echo "no jan-cli in this AppImage"
 fi
 
 # The app's own structured log records ([YYYY-MM-DD][HH:MM:SS][module][LEVEL] ...)
@@ -166,17 +186,23 @@ launch extracted "$ROOT/AppRun"
 if [ ! -d "$HOME/.local/share/Jan/data" ]; then
   fail "the extracted launch did not create $HOME/.local/share/Jan/data (app init did not run)"
 fi
+# The app has no --version; at startup it records its own in its data directory.
+STORE="$HOME/.local/share/Jan/data/store.json"
+VERSION_OUT[app]=$(jq -r '.version // empty' "$STORE" 2>/dev/null || true)
+if [ "${VERSION_OUT[app]}" != "$VERSION" ]; then
+  fail "the app reports version '${VERSION_OUT[app]}' in $STORE, expected $VERSION"
+fi
 launch fuse "$APPIMAGE"
 
 echo
 printf '%-40s %-6s %-7s %s\n' binary arch ldd version
-for bin in "$JAN" "$JAN_CLI" "$UV" "$BUN"; do
+for bin in "${BINARIES[@]}"; do
   name=${bin#"$ROOT"/}
   case $name in
     */jan-cli) v=${VERSION_OUT[jan-cli]} ;;
     */uv) v=${VERSION_OUT[uv]} ;;
     */bun) v=${VERSION_OUT[bun]} ;;
-    *) v=${VERSION_OUT[usr/bin/Jan]} ;;
+    *) v=${VERSION_OUT[app]} ;;
   esac
   printf '%-40s %-6s %-7s %s\n' "$name" "${ARCH_OK[$name]}" "${LDD_OK[$name]}" "$v"
 done

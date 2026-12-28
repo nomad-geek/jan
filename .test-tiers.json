@@ -1,5 +1,5 @@
 {
-  "$comment": "Lint for the Linux arm64 AppImage build: shellcheck on its scripts, actionlint on its workflow. The app's own JS/Rust suites run in the existing CI workflows.",
+  "$comment": "Lint for the Linux arm64 AppImage build: shellcheck on its scripts, unit tests for its version script, actionlint on its workflow. The app's own JS/Rust suites run in the existing CI workflows.",
   "format": "test-tiers/v1",
   "tiers": {
     "light": {
@@ -7,6 +7,12 @@
       "memory": "256m",
       "run": "shellcheck --severity=style scripts/linux-arm64/*.sh",
       "extra": [
+        {
+          "image": "node:24-bookworm-slim",
+          "workdir": "/code",
+          "memory": "256m",
+          "run": "node --test scripts/linux-arm64/version.test.mjs"
+        },
         {
           "image": "rhysd/actionlint:latest",
           "workdir": "/code",

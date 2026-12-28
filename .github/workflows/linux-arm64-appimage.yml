@@ -1,21 +1,21 @@
 name: linux-arm64-appimage
 
 # Builds an upstream Jan release tag as a Linux aarch64 AppImage on GitHub's
-# native ARM runners, CPU only, unsigned and without auto-update. Releases that
-# download their llama.cpp backend at runtime also get a linux-arm64 backend
-# archive, which the user installs once from Settings. See
-# scripts/linux-arm64/README.md.
+# native ARM runners, CPU only, unsigned and without auto-update. Releases from
+# 0.8.5 on carry the llama.cpp engine in the app; earlier ones download it at
+# runtime, and get a linux-arm64 backend archive the user installs once from
+# Settings. See scripts/linux-arm64/README.md.
 
 on:
   workflow_dispatch:
     inputs:
       tag:
-        description: 'Upstream Jan tag to build (e.g. v0.8.4), or main to try the compiled-in engine layout'
+        description: 'Upstream Jan tag to build (e.g. v0.8.8), or main to try the unreleased source'
         required: true
-        default: 'v0.8.4'
+        default: 'v0.8.8'
         type: string
       llama_cpp_tag:
-        description: 'janhq/llama.cpp release to build as the linux-arm64 backend (runtime-backend layout only)'
+        description: 'janhq/llama.cpp release to build as the linux-arm64 backend (Jan 0.8.4 and earlier only)'
         required: true
         default: 'b9967'
         type: string
@@ -49,46 +49,51 @@ jobs:
       version: ${{ steps.info.outputs.version }}
       sha: ${{ steps.info.outputs.sha }}
     steps:
+      - name: Check out the build scripts
+        uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          ref: ${{ github.sha }}
+          path: ci
+          sparse-checkout: scripts/linux-arm64
+          persist-credentials: false
+
       - name: Validate inputs
         env:
           TAG: ${{ inputs.tag }}
           LLAMA_TAG: ${{ inputs.llama_cpp_tag }}
         run: |
-          if ! [[ "$TAG" =~ ^(v[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?|main)$ ]]; then
-            echo "::error::tag must be vX.Y.Z[-suffix] or main, got '$TAG'"
-            exit 1
-          fi
+          node ci/scripts/linux-arm64/version.mjs check "$TAG"
           if ! [[ "$LLAMA_TAG" =~ ^b[0-9]+$ ]]; then
             echo "::error::llama_cpp_tag must look like b1234, got '$LLAMA_TAG'"
             exit 1
           fi
 
       # Straight from upstream: syncing a fork does not copy tags, and the
-      # fork's own copy of a tag is not what upstream released.
+      # fork's own copy of a tag is not what upstream released. Full ref names,
+      # so a branch named like the tag (or a tag named main) is never built.
       - name: Check out the upstream tag
         uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
         with:
           repository: janhq/jan
-          ref: ${{ inputs.tag }}
+          ref: ${{ inputs.tag == 'main' && 'refs/heads/main' || format('refs/tags/{0}', inputs.tag) }}
           path: jan
           fetch-depth: 1
           persist-credentials: false
 
       - name: Detect layout and version
         id: info
+        env:
+          TAG: ${{ inputs.tag }}
         run: |
           if [ -f jan/src-tauri/build-utils/engine-prebuilt.sh ] || grep -q '^build-engine:' jan/Makefile; then
             layout=engine
           else
             layout=runtime-backend
           fi
-          version=$(jq -r .version jan/src-tauri/tauri.conf.json)
+          # From the tag; for main, from the source. The script accepts only a
+          # plain version, since it goes into later steps and file names.
+          version=$(node ci/scripts/linux-arm64/version.mjs resolve "$TAG" jan)
           sha=$(git -C jan rev-parse HEAD)
-          # Both go into later steps and file names; accept nothing unexpected.
-          if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+([-.][0-9A-Za-z.]+)?$ ]]; then
-            echo "::error::unexpected version '$version' in src-tauri/tauri.conf.json"
-            exit 1
-          fi
           if ! [[ "$sha" =~ ^[0-9a-f]{40}$ ]]; then
             echo "::error::unexpected commit '$sha'"
             exit 1
@@ -143,7 +148,7 @@ jobs:
         run: '"$GITHUB_WORKSPACE/ci/scripts/linux-arm64/build-llama-backend.sh" "$LLAMA_TAG" "$RUNNER_TEMP/llama-out"'
 
       - name: Upload backend
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: llama-backend
           path: ${{ runner.temp }}/llama-out/
@@ -186,9 +191,9 @@ jobs:
           df -h
 
       - name: Install node
-        uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
         with:
-          node-version: 20
+          node-version: 24
 
       - name: Install Rust
         uses: dtolnay/rust-toolchain@6bed0761d98439e5a578e2877258200ad565ba87 # stable
@@ -215,6 +220,45 @@ jobs:
             echo "::error::expected a native arm64 host, got uname $(uname -m), node $(node -p process.arch)"
             exit 1
           fi
+
+      # The version fields in a tagged source can lag behind its tag.
+      - name: Set the version from the tag
+        if: inputs.tag != 'main'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: node ci/scripts/linux-arm64/version.mjs stamp "$VERSION" jan
+
+      # The engine builds every ggml ARM variant. The SME ones (armv9.2_*) need
+      # GCC 14; 22.04's archive has no compiler that knows +sme, so that runner
+      # leaves out only those two. Same choice as in llama-backend.
+      #
+      # -mno-outline-atomics: by default GCC calls __aarch64_* helpers for atomics
+      # in baseline ARMv8 code. The engine's archives come last on the worker's
+      # link line, after the only library there that defines the helpers, and GNU
+      # ld does not go back for them. With the flag the atomics are inline. CMake
+      # and the cc crate both take it from CFLAGS/CXXFLAGS.
+      - name: Set up the engine toolchain
+        if: needs.prepare.outputs.layout == 'engine'
+        run: |
+          version=$(. /etc/os-release && echo "$VERSION_ID")
+          case "$version" in
+            24.04)
+              sudo apt-get install -y gcc-14 g++-14
+              { echo "CC=gcc-14"; echo "CXX=g++-14"; } >>"$GITHUB_ENV"
+              ;;
+            22.04)
+              echo "SKIP_ARM_VARIANTS=armv9.2_1 armv9.2_2" >>"$GITHUB_ENV"
+              ;;
+            *)
+              echo "::error::no engine toolchain set up for Ubuntu $version"
+              exit 1
+              ;;
+          esac
+          { echo "CFLAGS=-mno-outline-atomics"; echo "CXXFLAGS=-mno-outline-atomics"; } >>"$GITHUB_ENV"
+
+      - name: Prepare the engine source
+        if: needs.prepare.outputs.layout == 'engine'
+        run: '"$GITHUB_WORKSPACE/ci/scripts/linux-arm64/prepare-engine.sh" "$GITHUB_WORKSPACE/jan" "$RUNNER_TEMP/engine-variants.txt"'
 
       - name: Retarget the Linux build to aarch64
         run: '"$GITHUB_WORKSPACE/ci/scripts/linux-arm64/retarget-sources.sh" "$GITHUB_WORKSPACE/jan"'
@@ -246,10 +290,10 @@ jobs:
         env:
           VERSION: ${{ needs.prepare.outputs.version }}
           LAYOUT: ${{ needs.prepare.outputs.layout }}
-        run: '"$GITHUB_WORKSPACE/ci/scripts/linux-arm64/verify-bundle.sh" "$GITHUB_WORKSPACE/jan" "$VERSION" "$LAYOUT" "$RUNNER_TEMP/dist"'
+        run: '"$GITHUB_WORKSPACE/ci/scripts/linux-arm64/verify-bundle.sh" "$GITHUB_WORKSPACE/jan" "$VERSION" "$LAYOUT" "$RUNNER_TEMP/dist" "$RUNNER_TEMP/engine-variants.txt"'
 
       - name: Upload AppImage
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: appimage
           path: ${{ runner.temp }}/dist/
@@ -257,7 +301,7 @@ jobs:
 
       - name: Upload build debug files
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: appimage-debug
           path: |
@@ -315,14 +359,14 @@ jobs:
           command -v fusermount fusermount3 || true
 
       - name: Download AppImage
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: appimage
           path: ${{ runner.temp }}/dist
 
       - name: Download backend
         if: needs.prepare.outputs.layout == 'runtime-backend'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: llama-backend
           path: ${{ runner.temp }}/llama-out
@@ -332,6 +376,12 @@ jobs:
           VERSION: ${{ needs.prepare.outputs.version }}
         run: '"$GITHUB_WORKSPACE/ci/scripts/linux-arm64/smoke-appimage.sh" "$RUNNER_TEMP/dist/Jan_${VERSION}_aarch64.AppImage" "$VERSION"'
 
+      - name: Smoke-test the engine
+        if: needs.prepare.outputs.layout == 'engine'
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        run: '"$GITHUB_WORKSPACE/ci/scripts/linux-arm64/smoke-engine.sh" "$RUNNER_TEMP/dist/Jan_${VERSION}_aarch64.AppImage" "$RUNNER_TEMP/dist/engine-variants.txt"'
+
       - name: Smoke-test the backend
         if: needs.prepare.outputs.layout == 'runtime-backend'
         env:
@@ -340,12 +390,13 @@ jobs:
 
       - name: Upload smoke logs
         if: failure()
-        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: smoke-logs
           path: |
             ${{ runner.temp }}/smoke/*.log
             ${{ runner.temp }}/smoke/home/.local/share/Jan/data/logs/
+            ${{ runner.temp }}/smoke-engine/*.log
           retention-days: 5
           if-no-files-found: ignore
 
@@ -359,14 +410,14 @@ jobs:
       contents: write
     steps:
       - name: Download AppImage
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: appimage
           path: dist
 
       - name: Download backend
         if: needs.prepare.outputs.layout == 'runtime-backend'
-        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: llama-backend
           path: dist
@@ -413,6 +464,13 @@ jobs:
                 exit 1
               fi
               echo "It carries $(wc -l <dist/llama-variants.txt) ARM CPU variants, and picks the best one for the CPU at runtime: \`$(paste -sd' ' dist/llama-variants.txt)\`."
+            else
+              if grep -qvE '^armv[0-9]+\.[0-9]+_[0-9]+$' dist/engine-variants.txt || ! [ -s dist/engine-variants.txt ]; then
+                echo "::error::unexpected contents in engine-variants.txt" >&2
+                exit 1
+              fi
+              echo
+              echo "The llama.cpp engine is built into the app; there is no backend to install. It carries $(wc -l <dist/engine-variants.txt) ARM CPU variants, and picks the best one for the CPU at runtime: \`$(paste -sd' ' dist/engine-variants.txt)\`."
             fi
             echo
             echo "Each file has a \`.sha256\` beside it: \`sha256sum -c <file>.sha256\`."
@@ -448,7 +506,7 @@ jobs:
             done
 
       - name: Publish release
-        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        uses: softprops/action-gh-release@4b16ca36ffa01f3b44351ceb81325d21f48602d5 # v3.1.1
         with:
           tag_name: ${{ inputs.tag }}-linux-arm64
           # The release tag lives in this repo, so it points at this workflow's
