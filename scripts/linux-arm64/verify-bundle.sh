@@ -3,22 +3,26 @@
 # stable name with a checksum beside it, ready to upload.
 #
 # Fails fast on: no AppImage or more than one, an AppImage or app binary that is
-# not aarch64, a missing aarch64 uv sidecar and, for builds with the compiled-in
-# engine, a missing engine worker or CPU backend.
+# not aarch64, a missing aarch64 uv sidecar, a version in the source that is not
+# the expected one and, for builds with the compiled-in engine, a missing engine
+# worker or CPU variant module.
 #
-# Usage: verify-bundle.sh <jan-dir> <version> <layout> <out-dir>
+# Usage: verify-bundle.sh <jan-dir> <version> <layout> <out-dir> [<variants-file>]
 #   layout: runtime-backend | engine
+#   variants-file: engine layout only, the ARM CPU variants the build declared;
+#     copied to <out-dir>/engine-variants.txt
 # Prints the AppImage's path in <out-dir> as the last line of output.
 set -euo pipefail
 
-if [ "$#" -ne 4 ]; then
-  echo "usage: $0 <jan-dir> <version> <layout> <out-dir>" >&2
+if [ "$#" -lt 4 ] || [ "$#" -gt 5 ]; then
+  echo "usage: $0 <jan-dir> <version> <layout> <out-dir> [<variants-file>]" >&2
   exit 2
 fi
 JAN_DIR=$1
 VERSION=$2
 LAYOUT=$3
 OUT_DIR=$4
+VARIANTS_FILE=${5:-}
 
 RELEASE="$JAN_DIR/src-tauri/target/release"
 BUNDLE="$RELEASE/bundle/appimage"
@@ -41,7 +45,15 @@ expect_arm64() {
   }
 }
 expect_arm64 "$IMAGE"
-expect_arm64 "$RELEASE/Jan"
+
+CONF="$JAN_DIR/src-tauri/tauri.conf.json"
+built_version=$(jq -r .version "$CONF")
+if [ "$built_version" != "$VERSION" ]; then
+  echo "::error::the source was built as version '$built_version', expected $VERSION"
+  exit 1
+fi
+# Releases without a mainBinaryName use the Cargo package's name.
+expect_arm64 "$RELEASE/$(jq -r '.mainBinaryName // "Jan"' "$CONF")"
 
 UV="$JAN_DIR/src-tauri/resources/bin/uv-aarch64-unknown-linux-gnu"
 [ -f "$UV" ] || {
@@ -58,10 +70,19 @@ case "$LAYOUT" in
       exit 1
     }
     expect_arm64 "$worker"
-    [ -n "$(find "$BUNDLE" -path '*.AppDir/*' -name 'libggml-cpu*.so*' | head -n 1)" ] || {
-      echo "::error::no libggml-cpu*.so in the AppDir; the CPU backend is missing"
+    if ! [ -s "$VARIANTS_FILE" ]; then
+      echo "::error::the engine layout needs the list of declared CPU variants"
       exit 1
-    }
+    fi
+    # ggml looks for its CPU variant modules beside the worker.
+    while IFS= read -r variant; do
+      module="$(dirname "$worker")/libggml-cpu-$variant.so"
+      [ -f "$module" ] || {
+        echo "::error::$module missing from the AppDir"
+        exit 1
+      }
+      expect_arm64 "$module"
+    done <"$VARIANTS_FILE"
     ;;
   runtime-backend) ;;
   *)
@@ -72,6 +93,7 @@ esac
 
 NAME="Jan_${VERSION}_aarch64.AppImage"
 mkdir -p "$OUT_DIR"
+if [ "$LAYOUT" = engine ]; then cp "$VARIANTS_FILE" "$OUT_DIR/engine-variants.txt"; fi
 cp "$IMAGE" "$OUT_DIR/$NAME"
 (cd "$OUT_DIR" && sha256sum "$NAME" >"$NAME.sha256" && cat "$NAME.sha256")
 if [ "$(basename "$IMAGE")" != "$NAME" ]; then
